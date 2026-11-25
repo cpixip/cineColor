@@ -49,18 +49,18 @@ Stage 1 is iterated: each pass picks the least saturated pixels anew under the c
 
 Stage 2 looks for the gray cluster in each of the 13 brightness bands. A cluster that lies farther from neutral than the tolerance (default 0.06 decades) counts as coloured, and its band is not used. With too few usable bands, Stage 2 is dropped. The log below the group panel shows how many bands were accepted.
 
-## Strength and trims
+## Amount and trims
 
-**Strength** scales the estimate, from 0 to 150 %. At 0 % only Trim out remains. This is probably the easiest option for fine tuning an automatich estimate - setting this value to 60% or so will reduce for example overcompensation which might occur for very sunny scenes.
+**Amount** scales the estimate, from 0 to 150 %. At 0 % only Trim out remains. This is probably the easiest option for fine tuning an automatic estimate - setting this value to 60% or so will reduce for example overcompensation which might occur for very sunny scenes.
 
 The two **trims** shift red and blue against green, in decades, by up to ±0.15. The shift is constant up to the highlights and fades out towards white.
 
-- **Trim in** acts before the estimator: the estimator works on the shifted material. It helps where a strong cast leaves Stage 2 too few gray bands. Often the estimate absorbs it; sometimes it stays in the result. The strength scales it together with the estimate.
-- **Trim out** acts after estimate and strength. It is the last touch by hand and is not scaled by the strength.
+- **Trim in** acts before the estimator: the estimator works on the shifted material. It helps where a strong cast leaves Stage 2 too few gray bands. Often the estimate absorbs it; sometimes it stays in the result. The amount scales it together with the estimate.
+- **Trim out** acts after estimate and amount. It is the last touch by hand and is not scaled by the amount.
 
-Values other than zero are shown in orange. The checkbox **active** next to Trim out switches it off in the display only, to compare; the LUTs and the exported material keep it. Switching off Trim in removes it from the computation altogether. **Reset** sets a trim back to zero; a double click on the strength slider or its label resets the strength.
+Values other than zero are shown in orange. The checkbox **active** next to Trim out switches it off in the display only, to compare; the LUTs and the exported material keep it. Switching off Trim in removes it from the computation altogether. **Reset** sets a trim back to zero; a double click on the amount slider or its label resets the amount.
 
-Try **Trims** if the **Strenght**slider does not improve the result. 
+Try **Trims** if the **Amount** slider does not improve the result. 
 
 ## Working with the vectorscope
 
@@ -77,7 +77,7 @@ The estimator **Original** together with dragging Out is the completely manual m
 
 ## Working with gray picks
 
-They are the last semi-automatic color correction option if the other algoritms fail. In this mode, you choose image areas which you know to be "gray", that is, without color.
+They are the last semi-automatic colour correction option if the other algorithms fail. In this mode, you choose image areas which you know to be "gray", that is, without colour.
 
 A `Shift`+click on a gray area of the frame sets a gray pick; the square shows the area that is sampled. A new pick selects the estimator "Picks" for its group. With one pick the correction is a gain, with two lift and gain, from three on gamma as well; Stage 2 is not used. 
 
@@ -91,7 +91,7 @@ Picks belong to a version of the group (next section). If a segment moves to ano
 
 A group can hold several versions of its settings. `Ctrl`+`Y` creates a new version as a copy of the current one, `Ctrl`+`B` and `Ctrl`+`N` step to the previous and next version, `Ctrl`+`X` deletes the current one. The version shown is the one that counts, also for the LUTs and the exported material.
 
-A version holds the estimator, the strength, both trims, the Stage 1 passes, the Stage 2 tolerance and the gray picks. Segments, checkmarks and an imported LUT are the same for all versions of a group.
+A version holds the estimator, the amount, both trims, the Stage 1 passes, the Stage 2 tolerance and the gray picks. Segments, checkmarks and an imported LUT are the same for all versions of a group.
 
 Different sets of gray picks are compared this way: `Ctrl`+`Y`, delete or add picks in the new version, then step back and forth.
 
@@ -134,7 +134,7 @@ The key `h` lists keys and mouse actions. Most controls explain themselves in th
 
 ## Status
 
-This is version 4.0: working software that one person uses on his own films, published in the hope that it is useful to others.
+This is version 4.1: working software that one person uses on his own films, published in the hope that it is useful to others.
 
 **No support is promised.** Bug reports are welcome and will be read.
 

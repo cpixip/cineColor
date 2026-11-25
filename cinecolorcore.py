@@ -87,7 +87,7 @@ DEFAULTS = {
     "stage2": True,
     "knot_edges": [10, 25, 40, 55, 70, 80, 88, 93, 96, 97.5, 98.5, 99.2, 99.7, 99.95],
     "sat_abs": 0.04, "max_shift": 0.06, "min_grey": 200, "limit": 0.10,
-    "strength": 1.0,
+    "amount": 1.0,
 }
 
 LUM = np.array([0.2126, 0.7152, 0.0722])
@@ -729,10 +729,10 @@ def stage2(X, M):
         return np.asarray(X, np.float32).copy()
     return np.stack([curve_apply(X[..., i], T2[c]) for i, c in enumerate(CH)], -1)
 
-def full(X, M, strength=None):
+def full(X, M, amount=None):
     if not M:
         return np.asarray(X, np.float32).copy()
-    s = M["prm"]["strength"] if strength is None else strength
+    s = M["prm"]["amount"] if amount is None else amount
     Y = stage2(stage1(X, M), M)
     if s != 1.0:
         lx, ly = np.log(np.maximum(X, 1e-6)), np.log(np.maximum(Y, 1e-6))
@@ -949,7 +949,7 @@ def unmap_log(curve, lx):
         out.append(float(np.interp(lx[c], y, np.log10(xin[ok]))))
     return out
 
-def adjust_curve(curve, strength=1.0, trim_rg=0.0, trim_bg=0.0):
+def adjust_curve(curve, amount=1.0, trim_rg=0.0, trim_bg=0.0):
     n = len(curve)
     v = np.linspace(0, 1, n, dtype=np.float32)
     x = to_lin(v).astype(np.float64)
@@ -957,12 +957,12 @@ def adjust_curve(curve, strength=1.0, trim_rg=0.0, trim_bg=0.0):
     ok = x > 1e-6
     lx = np.log10(np.where(ok, x, 1.0))
     d = np.where(ok[:, None], np.log10(np.maximum(y, 1e-9) / np.where(ok, x, 1.0)[:, None]), 0.0)
-    d *= strength
+    d *= amount
     w = np.where(lx <= TRIM_TOP, 1.0, np.clip(lx / TRIM_TOP, 0, 1)) * ok
     d[:, 0] += trim_rg * w
     d[:, 2] += trim_bg * w
     out = to_code(x[:, None] * 10 ** d)
-    out[~ok] = curve[~ok] if strength else v[~ok, None]
+    out[~ok] = curve[~ok] if amount else v[~ok, None]
     return np.maximum.accumulate(np.clip(out, 0, 1), axis=0).astype(np.float32)
 
 EDGE_FLOOR = float(np.log10(DEFAULTS["lin_min"]))
@@ -1136,7 +1136,7 @@ def lut_comments(film, folder, nframes, fam, M, group, nseg, gset=None, frames=N
     tin = (0.0, 0.0)
     if gset is not None:
         tin = eff_in(gset)
-        lines.append(f"Estimator: {EST_NAME[gset['est']]}, strength {gset['strength']:.2f}, "
+        lines.append(f"Estimator: {EST_NAME[gset['est']]}, amount {gset['amount']:.2f}, "
                      f"in trim R/G {tin[0]:+.3f}, B/G {tin[1]:+.3f}, "
                      f"out trim R/G {gset['trim_rg']:+.3f}, B/G {gset['trim_bg']:+.3f}")
     if gset is not None and gset["est"] == "orig" and (gset["trim_rg"] or gset["trim_bg"] or any(tin)):
@@ -1165,7 +1165,7 @@ def lut_comments(film, folder, nframes, fam, M, group, nseg, gset=None, frames=N
 
 GROUP_ALL, GROUP_OFF = "All", "1:1"
 GROUP_DEFAULTS = {"est": "s12",
-                  "strength": 1.0,
+                  "amount": 1.0,
                   "trim_in_rg": 0.0, "trim_in_bg": 0.0,
                   "trim_in_on": True,
                   "trim_rg": 0.0, "trim_bg": 0.0,
@@ -1186,6 +1186,8 @@ def clean_picks(lst):
     return out
 
 def gset_from(g, imported=False):
+    if "amount" not in g and "strength" in g:
+        g = dict(g, amount=g["strength"])
     out = {}
     for k, v0 in GROUP_DEFAULTS.items():
         if k == "est":

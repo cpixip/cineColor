@@ -43,7 +43,7 @@ from matplotlib.figure import Figure
 import cinecolorcore as cc
 from colorui import ColorCanvas, SceneBar, split_col, place_window, apply_dark, scale_font
 
-VERSION = "4.0"
+VERSION = "4.1"
 SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "cineColorQt_settings.json")
 SCOPE_PIX = 60000
@@ -722,7 +722,7 @@ def group_curves(r, gs, edges, tin=None):
     Tin = cc.trim_curve(*tin)
     sup = Main._support(r["M"], Tin)
     out = {}
-    s, trg, tbg = gs["strength"], gs["trim_rg"], gs["trim_bg"]
+    s, trg, tbg = gs["amount"], gs["trim_rg"], gs["trim_bg"]
     off = cc.eff_trims(gs) != (trg, tbg)
     for k in (1, 2):
         base = cc.compose(Tin, r[f"raw{k}"])
@@ -1441,7 +1441,7 @@ class Main(QMainWindow):
         lay = QVBoxLayout(w); lay.setContentsMargins(0, 4, 0, 4); lay.setSpacing(5)
         self.lbl_group = QLabel("–")
         self.lbl_group.setStyleSheet("font-weight: bold;")
-        self.lbl_group.setToolTip("Versions of the group's settings (estimator, strength, trims, iterations,\n"
+        self.lbl_group.setToolTip("Versions of the group's settings (estimator, amount, trims, iterations,\n"
                                   "tolerance, gray picks) -- segments, fit checkmarks and an imported\n"
                                   "LUT are the same for all versions.\n"
                                   "Ctrl+Y: new version, a copy of the current one.  Ctrl+B / Ctrl+N: previous /\n"
@@ -1564,22 +1564,22 @@ class Main(QMainWindow):
 
         v = step(2, "Parameters")
         r2 = QHBoxLayout()
-        lab = QLabel("Strength")
+        lab = QLabel("Amount")
         lab.setToolTip("Scales the estimate together with the in trim: 0 % is the original\n"
                        "(plus the out trim). The out trim is not scaled.")
         r2.addWidget(lab)
-        self._dbl_reset = {lab: "strength"}
-        self.sl_strength = QSlider(Qt.Horizontal)
-        self.sl_strength.setRange(0, 150)
-        self.sl_strength.setValue(100)
-        self.sl_strength.setFocusPolicy(Qt.NoFocus)
-        self.sl_strength.setToolTip(lab.toolTip())
-        self.sl_strength.valueChanged.connect(self._group_ui_changed)
-        r2.addWidget(self.sl_strength, 1)
-        self._dbl_reset[self.sl_strength] = "strength"
-        self.lbl_strength = QLabel("100 %")
-        self.lbl_strength.setFixedWidth(self.fontMetrics().horizontalAdvance("150 %") + 6)
-        r2.addWidget(self.lbl_strength)
+        self._dbl_reset = {lab: "amount"}
+        self.sl_amount = QSlider(Qt.Horizontal)
+        self.sl_amount.setRange(0, 150)
+        self.sl_amount.setValue(100)
+        self.sl_amount.setFocusPolicy(Qt.NoFocus)
+        self.sl_amount.setToolTip(lab.toolTip())
+        self.sl_amount.valueChanged.connect(self._group_ui_changed)
+        r2.addWidget(self.sl_amount, 1)
+        self._dbl_reset[self.sl_amount] = "amount"
+        self.lbl_amount = QLabel("100 %")
+        self.lbl_amount.setFixedWidth(self.fontMetrics().horizontalAdvance("150 %") + 6)
+        r2.addWidget(self.lbl_amount)
         v.addLayout(r2)
         self.sp_trim = {}
         self.lbl_trim = {}
@@ -1593,7 +1593,7 @@ class Main(QMainWindow):
                          "hardly any effect. The original image and “In” in the vectorscope show\n"
                          "the material after this trim.\n"
                          "Vectorscope with only “In” shown: drag to set it.",
-                   "out": "Out trim, after estimate and strength (decades, constant up to the\n"
+                   "out": "Out trim, after estimate and amount (decades, constant up to the\n"
                           "highlights, fading out towards white): the last touch by hand.\n"
                           "Vectorscope with only “Out” shown: drag to set it."}
         tip_cb = {"in": "Off: the group is computed without the in trim -- on the screen, in the\n"
@@ -1631,7 +1631,7 @@ class Main(QMainWindow):
             rb.setFocusPolicy(Qt.NoFocus)
             rb.setStyleSheet("QPushButton { padding: 1px 8px; }")
             rb.setToolTip(f"Trim {io}: R/G and B/G to 0, active.\n"
-                          "Strength: double click its label or slider.")
+                          "Amount: double click its label or slider.")
             rb.clicked.connect(lambda _=False, io=io: self._trim_reset(io))
             self.btn_trim_reset[io] = rb
             grid.addWidget(rb, row, 6)
@@ -1640,7 +1640,7 @@ class Main(QMainWindow):
         grid.setColumnStretch(7, 1)
         v.addLayout(grid)
         self._group_widgets = tuple(self.grp_est.buttons()) + tuple(self.sp_trim.values()) + (
-            self.sl_strength, self.cb_trim, self.cb_trim_in) + tuple(self.btn_trim_reset.values())
+            self.sl_amount, self.cb_trim, self.cb_trim_in) + tuple(self.btn_trim_reset.values())
         return w
 
     def dragEnterEvent(self, ev):
@@ -2261,9 +2261,9 @@ class Main(QMainWindow):
         self._fill_groups()
         self._group_panel_update()
         self._plotted = None
-        tweaks = gs["strength"] != 1.0 or self._has_trims(g)
+        tweaks = gs["amount"] != 1.0 or self._has_trims(g)
         self._note = (f"“{imp['file']}” imported into group “{g}” as its estimator “LUT”"
-                      + (" -- strength and trims of the version apply on top" if tweaks else ""))
+                      + (" -- amount and trims of the version apply on top" if tweaks else ""))
         self.status.showMessage(self._note)
         self._refit_now()
 
@@ -2375,8 +2375,8 @@ class Main(QMainWindow):
         self.grp_est.blockSignals(True)
         self.grp_est.button(cc.EST.index(est)).setChecked(True)
         self.grp_est.blockSignals(False)
-        self.sl_strength.setValue(int(round(gs["strength"] * 100)))
-        self.lbl_strength.setText(f"{self.sl_strength.value()} %")
+        self.sl_amount.setValue(int(round(gs["amount"] * 100)))
+        self.lbl_amount.setText(f"{self.sl_amount.value()} %")
         for key, sp in self.sp_trim.items():
             sp.setValue(gs[key])
         self.cb_trim.setChecked(bool(gs.get("trim_on", True)))
@@ -2405,10 +2405,10 @@ class Main(QMainWindow):
         if g == cc.GROUP_OFF:
             return
         gs = self._gset(g)
-        gs["strength"] = self.sl_strength.value() / 100.0
+        gs["amount"] = self.sl_amount.value() / 100.0
         gs["trim_rg"] = round(self.sp_trim["trim_rg"].value(), 4) + 0.0
         gs["trim_bg"] = round(self.sp_trim["trim_bg"].value(), 4) + 0.0
-        self.lbl_strength.setText(f"{self.sl_strength.value()} %")
+        self.lbl_amount.setText(f"{self.sl_amount.value()} %")
         self._adj_group = g
         self._set_busy("updating …")
         self._adj_timer.start()
@@ -2552,8 +2552,8 @@ class Main(QMainWindow):
             if self.cmb_tol.isEnabled():
                 self.cmb_tol.setCurrentIndex(TOL_CHOICES.index(cc.DEFAULTS["max_shift"]))
             return
-        if key == "strength":
-            self.sl_strength.setValue(100)
+        if key == "amount":
+            self.sl_amount.setValue(100)
         else:
             self.sp_trim[key].setValue(0.0)
 
@@ -2607,7 +2607,7 @@ class Main(QMainWindow):
 
     def _adj_sig(self, g):
         gs = self._gset(g)
-        return (self._est(g), round(gs["strength"], 4), gs["trim_rg"], gs["trim_bg"],
+        return (self._est(g), round(gs["amount"], 4), gs["trim_rg"], gs["trim_bg"],
                 bool(gs.get("trim_on", True)),
                 self.edges["shadows"], self.edges["highlights"])
 
@@ -4113,7 +4113,7 @@ class Main(QMainWindow):
             if r.get("kept"):
                 head += " (no segments in fit -- earlier fit kept)"
             lines.append(head + f", {r['npool']} samples, LUT {self._lut_text(g)}"
-                         + (f", {gs['strength'] * 100:.0f} %" if gs["strength"] != 1 else "")
+                         + (f", {gs['amount'] * 100:.0f} %" if gs["amount"] != 1 else "")
                          + (f", trim in {gs['trim_in_rg']:+.3f}/{gs['trim_in_bg']:+.3f}"
                             + ("" if gs.get("trim_in_on", True) else " (off)")
                             if gs["trim_in_rg"] or gs["trim_in_bg"] else "")
