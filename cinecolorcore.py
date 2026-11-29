@@ -659,8 +659,8 @@ def fit_picks(picks, prm=DEFAULTS, log=None):
         p.update(lo=lo, hi=hi)
         T1[c] = p
     Ymin, Ymax = float(y.min()), float(y.max())
-    log(f"Stage 1 from {k} gray pick(s) (Y {Ymin:.3f}–{Ymax:.3f}), Stage 2 off")
-    return {"prm": prm, "T1": T1, "T2": None, "anchors": [], "bands": [], "picks": k}
+    return {"prm": prm, "T1": T1, "T2": None, "anchors": [], "bands": [], "picks": k,
+            "picks_y": (Ymin, Ymax)}
 
 def _delta_eval(lx, d_inner, lo, hi):
     d = d_inner(np.clip(lx, lo, hi))
@@ -763,10 +763,7 @@ def fit(P, prm=DEFAULTS, log=None):
     prev = np.log10(stage1(probe3, M) / probe3[..., :1])
     passes = int(np.clip(prm.get("passes", STAGE1_PASSES), 0, STAGE1_MAX_PASSES))
     if passes:
-        log(f"Stage 1, {passes} pass(es) -- anchors S/M/H (shadows, mids, highlights), color in the "
-            "input (log R/G B/G); Δ = largest change of the curve against the pass before (decades):")
-    else:
-        log("Stage 1: off -- Stage 2 works on the uncorrected material")
+        log("Stage 1 passes: Δ change of the curve (decades), anchor color in the input (log R/G B/G)")
     for k in range(passes):
         Xc = stage1(P, M)
         Y, S = lum(Xc), sat(Xc)
@@ -795,11 +792,12 @@ def fit(P, prm=DEFAULTS, log=None):
         L = np.log10(np.maximum(x, 1e-9))
         trace.append({"x": x.tolist(), "y": y.tolist(), "n": [a["n"] for a in anchors],
                       "delta": dlt})
-        log(f"  {k + 1}: Δ {dlt:.4f}  " + "  ".join(
+        log(f"  {k + 1:2d}  Δ {dlt:.4f}  " + "  ".join(
             f"{'SMH'[j]} {L[j, 0] - L[j, 1]:+.3f} {L[j, 2] - L[j, 1]:+.3f}" for j in range(len(anchors))))
     if passes:
-        log("  anchors: " + ", ".join(f"{'SMH'[j]} Y {lum(x[j]):.3f} n {a['n']}"
+        log("  anchors  " + "  ".join(f"{'SMH'[j]} Y {lum(x[j]):.3f} n {a['n']}"
                                       for j, a in enumerate(anchors)))
+        log("  gamma    " + "  ".join(f"{c} {M['T1'][c]['gamma']:.2f}" for c in CH))
     M["anchors"] = anchors
     M["trace"] = trace
     X1 = stage1(P, M)
@@ -829,11 +827,12 @@ def fit(P, prm=DEFAULTS, log=None):
             pts = np.array(pts)
             yy = lum(pts)
             M["T2"] = {c: curve_make(pts[:, i], yy, prm["limit"]) for i, c in enumerate(CH)}
-        nok = sum(r["status"] == "ok" for r in bands)
-        nrej = sum(r["status"] == "verworfen" for r in bands)
-        log(f"Stage 2: {nok} of {len(bands)} bands with gray"
-            + (f", {nrej} rejected (colored)" if nrej else "")
-            + f" -- tolerance {prm['max_shift']:.2f}")
+        log("Stage 2 bands: Y range, status, cluster center (log R/G B/G), pixels")
+        for r in bands:
+            st = {"ok": "gray", "verworfen": "colored", "leer": "empty"}[r["status"]]
+            ctr = (f"{r['center'][0]:+.3f} {r['center'][1]:+.3f}  n {r['n']}"
+                   if r["center"] is not None else "")
+            log(f"  {r['lo']:.3f}–{r['hi']:.3f}  {st:8s}{ctr}")
         if M["T2"]:
             hits = {c: M["T2"][c]["hit"] for c in CH if M["T2"][c]["hit"]}
             if hits:
@@ -842,6 +841,48 @@ def fit(P, prm=DEFAULTS, log=None):
             log("Stage 2: too few bands with gray -- not applied")
     M["bands"] = bands
     return M
+
+CONV_DONE = 0.003
+CONV_SETTLE = 0.01
+CONV_RATIO = 0.8
+CAST_NEUTRAL = 0.01
+CAST_SLIGHT = 0.03
+CAST_STRONG = 0.08
+CAST_NAMES = ("red", "magenta", "blue", "azure", "cyan", "green", "yellow", "orange")
+HIGH_BAND = 93.0
+
+def s1_convergence(trace):
+    d = [t["delta"] for t in trace or []]
+    if not d:
+        return None
+    if d[-1] < CONV_DONE:
+        return "converged"
+    falling = len(d) < 2 or d[-1] < CONV_RATIO * d[-2]
+    if d[-1] < CONV_SETTLE and falling:
+        return "settling"
+    return "drifting"
+
+def cast_name(rg, bg):
+    m = float(np.hypot(rg, bg))
+    if m < CAST_NEUTRAL:
+        return "neutral"
+    k = int(np.round(np.degrees(np.arctan2(bg, rg)) / 45.0)) % 8
+    name = CAST_NAMES[k]
+    if m < CAST_SLIGHT:
+        return "slight " + name
+    if m > CAST_STRONG:
+        return "strong " + name
+    return name
+
+def band_strip(bands):
+    sym = {"ok": "✓", "verworfen": "✗", "leer": "·"}
+    n = [sum(r["status"] == s for r in bands) for s in ("ok", "verworfen", "leer")]
+    return " ".join(sym[r["status"]] for r in bands), n
+
+def highlights_unsupported(bands, prm=DEFAULTS):
+    edges = list(prm.get("knot_edges", DEFAULTS["knot_edges"]))
+    hi = [r for r, lo in zip(bands, edges[:-1]) if lo >= HIGH_BAND]
+    return bool(bands) and not any(r["status"] == "ok" for r in hi)
 
 FINE = list(np.linspace(1, 90, 18)) + [92, 94, 96, 97, 98, 98.75, 99.5]
 
@@ -924,7 +965,7 @@ def eff_trims(gs):
     return gs["trim_rg"], gs["trim_bg"]
 
 def eff_in(gs):
-    if not gs.get("trim_in_on", True):
+    if not gs.get("trim_in_on", True) or gs.get("est") == "orig":
         return 0.0, 0.0
     return float(gs.get("trim_in_rg", 0.0)), float(gs.get("trim_in_bg", 0.0))
 
@@ -1215,6 +1256,10 @@ def gset_from(g, imported=False):
     elif g.get(LEGACY_PICKS):
         out[LEGACY_PICKS] = True
     out["est"] = est
+    if est == "orig" and out["trim_in_on"] and (out["trim_in_rg"] or out["trim_in_bg"]):
+        out["trim_rg"] = round(out["trim_rg"] + out["trim_in_rg"], 4) + 0.0
+        out["trim_bg"] = round(out["trim_bg"] + out["trim_in_bg"], 4) + 0.0
+        out["trim_in_rg"] = out["trim_in_bg"] = 0.0
     if "picks" in g:
         out["picks"] = clean_picks(g["picks"])
     else:

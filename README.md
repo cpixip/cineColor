@@ -38,16 +38,18 @@ Each group has its own estimator, chosen with the buttons in section 1 of the gr
 
 | | |
 |---|---|
-| **Original** | no estimate; only the manual shifts (trims) apply |
+| **Original** | no estimate; only the manual shift with Trim out applies |
 | **Stage 1** | lift, gamma and gain per channel, through three gray anchors in the shadows, mid tones and highlights |
-| **Stage 2** | Stage 2 alone, on the uncorrected material |
+| **Stage 2** | Stage 2 alone, without Stage 1 |
 | **Stage 1+2** | Stage 1, then Stage 2 on its result — the default |
 | **Picks** | from the gray picks of the group |
 | **LUT** | an imported LUT, as it is |
 
 Stage 1 is iterated: each pass picks the least saturated pixels anew under the correction found so far (default 5 passes). With a strong cast this helps; with a dominant scene colour such as sand or grass, the picks drift towards that colour.
 
-Stage 2 looks for the gray cluster in each of the 13 brightness bands. A cluster that lies farther from neutral than the tolerance (default 0.06 decades) counts as coloured, and its band is not used. With too few usable bands, Stage 2 is dropped. The log below the group panel shows how many bands were accepted.
+Stage 2 looks for the gray cluster in each of the 13 brightness bands. A cluster that lies farther from neutral than the tolerance (default 0.06 decades) counts as coloured, and its band is not used. With too few usable bands, Stage 2 is dropped.
+
+The log below the group panel sums up the estimate. For Stage 1 it names the cast found in the input at the three anchors, in words, and whether the passes converged; "drifting" in orange means the anchors were still moving. For Stage 2 it shows which bands were used, from dark to bright: ✓ gray, ✗ coloured, · empty. Warnings are orange. The checkbox **details** adds the full protocol of the fit.
 
 ## Amount and trims
 
@@ -55,7 +57,7 @@ Stage 2 looks for the gray cluster in each of the 13 brightness bands. A cluster
 
 The two **trims** shift red and blue against green, in decades, by up to ±0.15. The shift is constant up to the highlights and fades out towards white.
 
-- **Trim in** acts before the estimator: the estimator works on the shifted material. It helps where a strong cast leaves Stage 2 too few gray bands. Often the estimate absorbs it; sometimes it stays in the result. The amount scales it together with the estimate.
+- **Trim in** acts before the estimator: the estimator works on the shifted material. It helps where a strong cast leaves Stage 2 too few gray bands. Often the estimate absorbs it; sometimes it stays in the result. The amount scales it together with the estimate. With the estimator Original, which has no estimate, Trim in would do the same as Trim out and is not available.
 - **Trim out** acts after estimate and amount. It is the last touch by hand and is not scaled by the amount.
 
 Values other than zero are shown in orange. The checkbox **active** next to Trim out switches it off in the display only, to compare; the LUTs and the exported material keep it. Switching off Trim in removes it from the computation altogether. **Reset** sets a trim back to zero; a double click on the amount slider or its label resets the amount.
@@ -69,17 +71,17 @@ The vectorscope at the bottom right shows the colours of the visible part of the
 With only one of the two clouds shown, dragging inside the circle shifts it:
 
 - dragging **Out** sets Trim out, and the image follows at once;
-- dragging **In** sets Trim in; the estimate is recomputed when the mouse is released.
+- dragging **In** sets Trim in; the estimate is recomputed when the mouse is released. With the estimator Original, dragging always sets Trim out.
 
 `Esc` while dragging cancels the drag. The distance moved does not depend on the gain of the display; one pixel is about 0.0025 decades. With both clouds shown, nothing is dragged.
 
-The estimator **Original** together with dragging Out is the completely manual mode: no estimate, only the shift by hand. With any other estimator, dragging Out shifts the result of the estimate.
+The estimator **Original** together with dragging is the completely manual mode: no estimate, only the shift by hand. With any other estimator, dragging Out shifts the result of the estimate.
 
 ## Working with gray picks
 
 They are the last semi-automatic colour correction option if the other algorithms fail. In this mode, you choose image areas which you know to be "gray", that is, without colour.
 
-A `Shift`+click on a gray area of the frame sets a gray pick; the square shows the area that is sampled. A new pick selects the estimator "Picks" for its group. With one pick the correction is a gain, with two lift and gain, from three on gamma as well; Stage 2 is not used. 
+A `Shift`+click on a gray area of the frame sets a gray pick; the square shows the area that is sampled. A new pick selects the estimator "Picks" for its group. With one pick the correction is a gain, with two lift and gain, from three on gamma as well; Stage 2 is not used. Best are three picks, one each in the shadows, the mid tones and the highlights.
 
 Only picks on active segments count. Picks on passive segments are drawn pale and have no effect.
 
@@ -134,7 +136,7 @@ The key `h` lists keys and mouse actions. Most controls explain themselves in th
 
 ## Status
 
-This is version 4.1: working software that one person uses on his own films, published in the hope that it is useful to others.
+This is version 4.2: working software that one person uses on his own films, published in the hope that it is useful to others.
 
 **No support is promised.** Bug reports are welcome and will be read.
 

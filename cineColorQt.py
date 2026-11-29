@@ -43,10 +43,11 @@ from matplotlib.figure import Figure
 import cinecolorcore as cc
 from colorui import ColorCanvas, SceneBar, split_col, place_window, apply_dark, scale_font
 
-VERSION = "4.1"
+VERSION = "4.2"
 SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "cineColorQt_settings.json")
 SCOPE_PIX = 60000
+LOG_W = 60
 SCOPE_GAINS = (1.0, 1.5, 2.0, 3.0, 4.0)
 SCOPE_DRAG_GAIN = 8.0
 SKIN_DEG = 123.0
@@ -56,6 +57,7 @@ GROUP_COLS = [(110, 150, 200), (255, 150, 40), (90, 200, 90), (220, 80, 220), (2
               (60, 210, 220), (230, 90, 90), (170, 130, 255)]
 OFF_COL = (60, 60, 64)
 GREY_COLS = ((0, 230, 255), (255, 220, 0), (230, 60, 60))
+GREY_ALPHA = 0.60
 GREY_MODES = ("Off", "Stage 1 anchors", "Stage 2 clusters", "Stage 2 rejected", "All")
 PASS_CHOICES = (1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30)
 
@@ -674,32 +676,40 @@ class AnalyseWorker(QThread):
             traceback.print_exc()
             self.failed.emit(f"{type(e).__name__}: {e}")
 
-def compute_fit(A, scenes, excl, picks, prm, imported=None, tin=(0.0, 0.0)):
+def compute_fit(A, scenes, excl, picks, prm, imported=None, tin=(0.0, 0.0), orig=False):
     log = []
     P, _PS = cc.build_pool(A, scenes, excl)
     P0 = P
+    npool = len(P)
     tin = (float(tin[0]), float(tin[1]))
     Tin = cc.trim_curve(*tin)
     if Tin is not None:
         P = cc.map_lin(P, Tin)
         if picks is not None:
             picks = cc.map_lin(np.asarray(picks, np.float32), Tin)
-        log.append(f"In trim R/G {tin[0]:+.3f}, B/G {tin[1]:+.3f}: estimated on the shifted material")
 
     def thin(X):
         return X[np.linspace(0, len(X) - 1, 200000).astype(int)] if len(X) > 200000 else X
-    if imported is not None and picks is None:
+    if orig or (imported is not None and picks is None):
         if len(P) < 200:
             t = np.logspace(-2.5, 0, 400).astype(np.float32)
             P0 = np.repeat(np.stack([t, t, t], -1), 5, axis=0)
             P = P0 if Tin is None else cc.map_lin(P0, Tin)
-        meta = {k: v for k, v in imported.items() if k != "curve"}
-        M = {"imported": meta, "T1": None, "T2": None, "bands": []}
-        c = np.asarray(imported["curve"], np.float32)
-        log.append(f"Imported LUT: film {meta.get('film') or '?'}, group {meta.get('group') or '?'}"
-                   f", file {meta.get('file') or '?'} -- no fit, Stage 1 = Stage 1+2")
+        if orig:
+            M = {"orig": True, "prm": dict(cc.DEFAULTS, **prm), "T1": None, "T2": None,
+                 "anchors": [], "bands": []}
+            c = cc.identity_curve()
+        else:
+            meta = {k: v for k, v in imported.items() if k != "curve"}
+            M = {"imported": meta, "T1": None, "T2": None, "bands": []}
+            c = np.asarray(imported["curve"], np.float32)
+            where = meta.get("path") or meta.get("file") or "?"
+            if len(where) > LOG_W - 4:
+                where = where[:12] + "…" + where[-(LOG_W - 17):]
+            log.append(f"Imported LUT: film {meta.get('film') or '?'}, group “{meta.get('group') or '?'}”")
+            log.append(f"    {where}")
         P, P0 = thin(P), thin(P0)
-        return {"M": M, "log": log, "warn": [], "npool": len(P), "P": P, "P0": P0, "tin": tin,
+        return {"M": M, "log": log, "warn": [], "npool": npool, "P": P, "P0": P0, "tin": tin,
                 "neutral0": cc.neutral_curve(P, cc.FINE), "raw1": c, "raw2": c}
     if picks is not None:
         M = cc.fit_picks(picks, prm=prm, log=log.append)
@@ -708,29 +718,29 @@ def compute_fit(A, scenes, excl, picks, prm, imported=None, tin=(0.0, 0.0)):
             P0 = P
     else:
         if len(P) < 1000:
-            return {"M": None, "npool": len(P), "log": [f"too few samples ({len(P)}) -- no fit"],
+            return {"M": None, "npool": npool, "log": [f"too few samples ({len(P)}) -- no fit"],
                     "warn": cc.pool_warnings(A, scenes, excl)}
         M = cc.fit(P, prm=prm, log=log.append)
     warn = cc.pool_warnings(A, scenes, excl, M)
     P, P0 = thin(P), thin(P0)
-    return {"M": M, "log": log, "warn": warn, "npool": len(P), "P": P, "P0": P0, "tin": tin,
+    return {"M": M, "log": log, "warn": warn, "npool": npool, "P": P, "P0": P0, "tin": tin,
             "neutral0": cc.neutral_curve(P, cc.FINE),
             "raw1": cc.code_curve(M, 1), "raw2": cc.code_curve(M, 2)}
 
 def group_curves(r, gs, edges, tin=None):
     tin = r.get("tin", (0.0, 0.0)) if tin is None else tin
     Tin = cc.trim_curve(*tin)
-    sup = Main._support(r["M"], Tin)
+    sups = {1: Main._support(r["M"], Tin, stage2=False), 2: Main._support(r["M"], Tin)}
     out = {}
     s, trg, tbg = gs["amount"], gs["trim_rg"], gs["trim_bg"]
     off = cc.eff_trims(gs) != (trg, tbg)
     for k in (1, 2):
         base = cc.compose(Tin, r[f"raw{k}"])
         c = cc.adjust_curve(base, s, trg, tbg)
-        out[f"curve{k}"] = cc.edge_curve(c, sup, edges["shadows"], edges["highlights"])
+        out[f"curve{k}"] = cc.edge_curve(c, sups[k], edges["shadows"], edges["highlights"])
         if off:
             c = cc.adjust_curve(base, s, 0.0, 0.0)
-            out[f"disp{k}"] = cc.edge_curve(c, sup, edges["shadows"], edges["highlights"])
+            out[f"disp{k}"] = cc.edge_curve(c, sups[k], edges["shadows"], edges["highlights"])
         else:
             out[f"disp{k}"] = out[f"curve{k}"]
     ident = cc.identity_curve()
@@ -794,7 +804,8 @@ class GroupWorker(QThread):
                         prm = dict(self.prm, passes=cc.est_passes(job["gs"]),
                                    max_shift=float(job["gs"].get("s2_tol", cc.DEFAULTS["max_shift"])))
                         fit = compute_fit(self.A, job["scenes"], job["excl"], job["picks"], prm,
-                                          job.get("imported"), job["key"][3])
+                                          job.get("imported"), job["key"][3],
+                                          orig=job["key"][2][0] == "orig")
                     adj = group_adjust(fit, job["gs"], job["edges"]) if fit.get("M") is not None \
                         else None
                     devs = {}
@@ -1052,8 +1063,9 @@ class Main(QMainWindow):
         self.cmb_prev.setToolTip("Show the frame with the correction of another group (v: next).\n"
                                  "Changes nothing -- assign per right click in the list.\n"
                                  "The gray picks of the frame's own group are drawn hollow in the\n"
-                                 "gray diagram, mapped with the previewed group. A new gray pick\n"
-                                 "switches the preview back to “own group”.")
+                                 "gray diagram, mapped with the previewed group. Any change to the\n"
+                                 "group's settings (estimator, amount, trims, vectorscope drag, gray\n"
+                                 "picks, versions) switches the preview back to “own group”.")
         self.cmb_prev.currentIndexChanged.connect(lambda *_: self._redraw())
         top.addWidget(self.cmb_prev)
         top.addSpacing(8)
@@ -1128,7 +1140,7 @@ class Main(QMainWindow):
         row.addWidget(QLabel("Gray pixels:"))
         self.grp_grey = QButtonGroup(self)
         self.grp_grey.setExclusive(True)
-        for k, t in enumerate(("Original", "Stage 1", "Stage 1+2")):
+        for k, t in enumerate(("Original", "Stage 1", "Output")):
             cb = QCheckBox(t)
             cb.setFocusPolicy(Qt.NoFocus)
             self.grp_grey.addButton(cb, k)
@@ -1236,7 +1248,16 @@ class Main(QMainWindow):
         side.addWidget(self._build_group_panel())
         t = QLabel("Log"); t.setStyleSheet("font-weight: bold;")
         self.lbl_log = t
-        side.addWidget(t)
+        row = QHBoxLayout(); row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(t, 1)
+        self.cb_details = QCheckBox("details")
+        self.cb_details.setFocusPolicy(Qt.NoFocus)
+        self.cb_details.setToolTip("Append the full protocol of the fit: the passes of Stage 1\n"
+                                   "(change Δ, anchor color in the input), anchors and gamma,\n"
+                                   "the bands of Stage 2, the timing of the analysis.")
+        self.cb_details.toggled.connect(lambda *_: self._report())
+        row.addWidget(self.cb_details)
+        side.addLayout(row)
         self.txt = QPlainTextEdit(); self.txt.setReadOnly(True)
         self.txt.setMinimumHeight(5 * self.fontMetrics().height() + 12)
         self.txt.setStyleSheet("font-family: Consolas, monospace; font-size: 8pt;")
@@ -1345,10 +1366,7 @@ class Main(QMainWindow):
                                 "rgb": [float(v) for v in rgb]})
         self._focus = g
         self._gset(g)["est"] = "picks"
-        if self.cmb_prev.currentIndex() > 0:
-            self.cmb_prev.blockSignals(True)
-            self.cmb_prev.setCurrentIndex(0)
-            self.cmb_prev.blockSignals(False)
+        self._end_preview(g, quiet=True)
         L = np.log10(rgb)
         self.status.showMessage(f"Gray pick for “{g}”: Y {float(cc.lum(rgb[None])[0]):.3f}, "
                                 f"R/G {L[0] - L[1]:+.3f}, B/G {L[2] - L[1]:+.3f} -- "
@@ -1362,6 +1380,7 @@ class Main(QMainWindow):
         lst = self._vpicks(g)
         lst[:] = [p for p in lst if p is not q]
         self._focus = g
+        self._end_preview(g)
         self._picks_changed()
 
     def _picks_changed(self):
@@ -1408,6 +1427,7 @@ class Main(QMainWindow):
             return
         lst.clear()
         self._focus = g
+        self._end_preview(g)
         self._picks_changed()
 
     def _image_menu(self, canvas, pos):
@@ -2007,6 +2027,7 @@ class Main(QMainWindow):
         else:
             gs.pop("versions", None)
             gs.pop("ver", None)
+        self._end_preview(g, quiet=True)
         self._adj_timer.stop()
         self._set_busy(None)
         self._focus = g
@@ -2217,7 +2238,8 @@ class Main(QMainWindow):
                                     "nothing to import.")
             return
         imp = {"film": info.get("film", ""), "group": src,
-               "file": os.path.basename(path), "curve": cc.curve_to_text(curve)}
+               "file": os.path.basename(path), "path": os.path.abspath(path),
+               "curve": cc.curve_to_text(curve)}
         if into is not None:
             self._import_into(into, imp)
             return
@@ -2385,6 +2407,9 @@ class Main(QMainWindow):
             w.blockSignals(False)
         self.grp_est.button(cc.EST.index("picks")).setEnabled(on and bool(pka))
         self.grp_est.button(cc.EST.index("lut")).setEnabled(on and bool(im))
+        for w in (self.sp_trim["trim_in_rg"], self.sp_trim["trim_in_bg"], self.cb_trim_in,
+                  self.btn_trim_reset["in"]):
+            w.setEnabled(on and est != "orig")
         self._mark_trims()
         n = int(gs.get("passes", cc.STAGE1_PASSES))
         self.cmb_passes.blockSignals(True)
@@ -2400,6 +2425,19 @@ class Main(QMainWindow):
         self.cmb_tol.blockSignals(False)
         self.cmb_tol.setEnabled(auto)
 
+    def _end_preview(self, g, quiet=False):
+        pv = self._preview()
+        if pv is None or pv == g:
+            return False
+        self.cmb_prev.blockSignals(True)
+        self.cmb_prev.setCurrentIndex(0)
+        self.cmb_prev.blockSignals(False)
+        self._plotted = None
+        self._redraw()
+        if not quiet:
+            self.status.showMessage(f"Preview “{pv}” ended -- the settings act on “{g}”")
+        return True
+
     def _group_ui_changed(self, *_):
         g = self._panel_group()
         if g == cc.GROUP_OFF:
@@ -2408,6 +2446,7 @@ class Main(QMainWindow):
         gs["amount"] = self.sl_amount.value() / 100.0
         gs["trim_rg"] = round(self.sp_trim["trim_rg"].value(), 4) + 0.0
         gs["trim_bg"] = round(self.sp_trim["trim_bg"].value(), 4) + 0.0
+        self._end_preview(g)
         self.lbl_amount.setText(f"{self.sl_amount.value()} %")
         self._adj_group = g
         self._set_busy("updating …")
@@ -2418,6 +2457,7 @@ class Main(QMainWindow):
         if g == cc.GROUP_OFF:
             return
         self._gset(g)["est"] = cc.EST[max(0, self.grp_est.checkedId())]
+        self._end_preview(g)
         self._save_state()
         self._group_panel_update()
         if self.A is None:
@@ -2432,6 +2472,7 @@ class Main(QMainWindow):
         gs = self._gset(g)
         gs["trim_in_rg"] = round(self.sp_trim["trim_in_rg"].value(), 4) + 0.0
         gs["trim_in_bg"] = round(self.sp_trim["trim_in_bg"].value(), 4) + 0.0
+        self._end_preview(g)
         self._trim_in_apply(g)
 
     def _trim_in_apply(self, g):
@@ -2446,7 +2487,7 @@ class Main(QMainWindow):
 
     def _mark_trims(self, *_):
         for io, keys in (("in", ("trim_in_rg", "trim_in_bg")), ("out", ("trim_rg", "trim_bg"))):
-            active = self.cb_trims[io].isChecked()
+            active = self.cb_trims[io].isChecked() and self.cb_trims[io].isEnabled()
             for key in keys:
                 sp = self.sp_trim[key]
                 on = abs(sp.value()) > 1e-9
@@ -2467,16 +2508,21 @@ class Main(QMainWindow):
         if g == cc.GROUP_OFF:
             return
         self._gset(g)["trim_in_on"] = bool(on)
+        self._end_preview(g)
         self._mark_trims()
         self._trim_in_apply(g)
 
     def _scope_drag_start(self, which):
         g = self._panel_group()
+        if which == "in" and g != cc.GROUP_OFF and self._est(g) == "orig":
+            which = "out"
+            self.scope.show = [False, True]
         keys = ("trim_in_rg", "trim_in_bg") if which == "in" else ("trim_rg", "trim_bg")
         if g == cc.GROUP_OFF or not self.sp_trim[keys[0]].isEnabled():
             self._sdrag = None
             self.status.showMessage("Vectorscope: no group with a correction here")
             return
+        self._end_preview(g, quiet=True)
         gs = self._gset(g)
         onk = "trim_in_on" if which == "in" else "trim_on"
         self._sdrag = {"g": g, "which": which, "keys": keys, "onk": onk,
@@ -2561,6 +2607,7 @@ class Main(QMainWindow):
         g = self._panel_group()
         if g == cc.GROUP_OFF:
             return
+        self._end_preview(g)
         gs = self._gset(g)
         if io == "in":
             had_in = any(cc.eff_in(gs))
@@ -2663,6 +2710,10 @@ class Main(QMainWindow):
     def _pool_key(self, g):
         est = self._est(g)
         gs = self._gset(g)
+        if est == "orig":
+            mine = [j for j in range(len(self.scenes)) if self._group(j) == g]
+            act = [j for j in mine if self._infit(j)] or mine
+            return (tuple(self.scenes[j] for j in act), (), ("orig",), (0.0, 0.0))
         tin = tuple(round(float(v), 4) for v in cc.eff_in(gs))
         pk = tuple(tuple(round(v, 6) for v in q["rgb"]) for q in self._fit_picks(g))
         im = gs.get("imported") if est == "lut" else None
@@ -3169,16 +3220,22 @@ class Main(QMainWindow):
         if sat != 1.0:
             a, b = saturate(a, sat), saturate(b, sat)
         gm = self.cmb_grey.currentIndex()
-        if gm and self.R is not None and not self.R["M"].get("imported"):
+        if gm and self.R is not None and not (self.R["M"].get("imported") or self.R["M"].get("orig")):
             Tin = cc.trim_curve(*self.R.get("tin", (0.0, 0.0)))
             hcm = hc if Tin is None else cc.to_code(cc.map_lin(cc.to_lin(hc), Tin))
             masks = list(zip(cc.grey_masks(hcm, self.R["M"], self.crop), GREY_COLS))
             masks = [masks[gm - 1]] if gm <= 3 else masks[2::-1]
+            colmap = np.zeros(src.shape[:2] + (3,), np.uint8)
+            hit = np.zeros(src.shape[:2], bool)
             for m, col in masks:
                 if self._shown_full:
                     m = np.repeat(np.repeat(m, 2, 0), 2, 1)[:src.shape[0], :src.shape[1]]
-                a[m] = col
-                b[m] = col
+                colmap[m] = col
+                hit |= m
+            if hit.any():
+                for img in (a, b):
+                    mix = cv2.addWeighted(img, 1.0 - GREY_ALPHA, colmap, GREY_ALPHA, 0.0)
+                    img[hit] = mix[hit]
         if self.flip:
             a, b = np.ascontiguousarray(a[::-1]), np.ascontiguousarray(b[::-1])
         self._ab = (a, b, size)
@@ -3283,8 +3340,8 @@ class Main(QMainWindow):
         key = self._out_key()
         ina = apply_curve(sub, self._tabs_in()[1])
         outb = apply_curve(sub, self.tab_out0[key]) if key is not None else None
-        self.scope.can_drag = (self._panel_group() != cc.GROUP_OFF
-                               and self._shown_group() == self._panel_group())
+        pg = self._panel_group()
+        self.scope.can_drag = pg != cc.GROUP_OFF and pg in (self._shown_group(), self._cur_group())
         self.scope.set_data(ina, outb, "full" if whole else "zoomed")
         self._hover_draw()
 
@@ -4083,48 +4140,121 @@ class Main(QMainWindow):
         except OSError as e:
             self.status.showMessage(f"State not saved: {e}")
 
+    LOG_C0, LOG_C1 = 14, 17
+
+    @staticmethod
+    def _wrap_log(t, width=LOG_W):
+        import textwrap
+        parts = t.split(" -- ")
+        out = textwrap.wrap(parts[0], width, subsequent_indent="    ") or [""]
+        for q in parts[1:]:
+            out += textwrap.wrap("-- " + q, width, initial_indent="    ", subsequent_indent="       ")
+        return out
+
     def _report(self):
+        C0, C1 = self.LOG_C0, self.LOG_C1
+        warn_col = "#ff8c28"
         lines = []
-        if getattr(self, "_cache_line", None):
-            lines.append(self._cache_line)
-        if getattr(self, "_timing_line", None):
-            lines.append(self._timing_line)
+        cache_line = getattr(self, "_cache_line", None)
+        if cache_line and self.A is None:
+            lines.append(cache_line)
+            cache_line = None
         cur = self._panel_group() if self.scenes else cc.GROUP_ALL
         g = cc.GROUP_ALL if cur == cc.GROUP_OFF else cur
         self.lbl_log.setText(f"Log -- {g}" + (" (the 1:1 segment is compared with All)"
                                                if cur == cc.GROUP_OFF else ""))
         r = self.RG.get(g)
-        nseg = sum(self._group(j) == g for j in range(len(self.scenes)))
+        js = [j for j in range(len(self.scenes)) if self._group(j) == g]
+        nseg = len(js)
+        nact = sum(self._infit(j) for j in js)
+        nfr = sum(self.scenes[j][1] - self.scenes[j][0] for j in js)
         gs = self._gset(g)
-        head = f"{g}: {nseg} seg."
-        if g in self._pending:
-            head += " -- computing …"
-        elif g in self._stale:
-            head += " -- stale, shows the previous result"
-        if g == cc.GROUP_ALL and nseg == 0:
-            lines.append(f"{g}: empty -- not used")
-        elif r is None:
-            lines.append(head + ", not fitted yet")
-        elif r.get("M") is None:
-            lines.append(head + ", " + "; ".join(r["log"]))
-            lines += ["  " + t for t in r.get("warn", [])]
+        est = self._est(g)
+        seg = f"{nseg} seg." + (f" ({nact} active)" if nact != nseg else "")
+        if est in ("s1", "s2", "s12") and r is not None and r.get("npool"):
+            size = f"{r['npool']} samples"
         else:
-            M = r["M"]
-            if r.get("kept"):
-                head += " (no segments in fit -- earlier fit kept)"
-            lines.append(head + f", {r['npool']} samples, LUT {self._lut_text(g)}"
-                         + (f", {gs['amount'] * 100:.0f} %" if gs["amount"] != 1 else "")
-                         + (f", trim in {gs['trim_in_rg']:+.3f}/{gs['trim_in_bg']:+.3f}"
-                            + ("" if gs.get("trim_in_on", True) else " (off)")
-                            if gs["trim_in_rg"] or gs["trim_in_bg"] else "")
-                         + (f", trim out {gs['trim_rg']:+.3f}/{gs['trim_bg']:+.3f}"
-                            + ("" if gs.get("trim_on", True) else " (display: off)")
-                            if gs["trim_rg"] or gs["trim_bg"] else ""))
-            if not M.get("imported") and M.get("T1"):
-                lines.append("  Stage 1: " + "  ".join(
-                    f"{c} γ{M['T1'][c]['gamma']:.2f}" for c in cc.CH))
-            lines += ["  " + t for t in r.get("warn", [])]
-            lines += ["  " + t for t in r["log"]]
+            size = f"{nfr} frames"
+        lines.append(f"{g + ':':<{C0 - 1}} " + f"{seg:<{C1}}" + size)
+        items = []
+        if gs["amount"] != 1 and est != "orig":
+            items.append(f"amount {gs['amount'] * 100:.0f} %")
+        if (gs["trim_in_rg"] or gs["trim_in_bg"]) and est != "orig":
+            items.append(f"trim in {gs['trim_in_rg']:+.3f}/{gs['trim_in_bg']:+.3f}"
+                         + ("" if gs.get("trim_in_on", True) else " (off)"))
+        if gs["trim_rg"] or gs["trim_bg"]:
+            items.append(f"trim out {gs['trim_rg']:+.3f}/{gs['trim_bg']:+.3f}"
+                         + ("" if gs.get("trim_on", True) else " (display off)"))
+        if items:
+            lines.append(" " * C0 + "".join(f"{t:<{C1}}" for t in items[:-1]) + items[-1])
+        state = None
+        if g == cc.GROUP_ALL and nseg == 0:
+            state = "empty -- not used"
+        elif g in self._pending:
+            state = "computing …"
+        elif g in self._stale:
+            state = "stale -- shows the previous result"
+        elif r is None:
+            state = "not fitted yet"
+        elif r.get("kept"):
+            state = "no active segments -- earlier fit kept"
+        if state:
+            lines.append([(state, warn_col)])
+        if r is None or (g == cc.GROUP_ALL and nseg == 0):
+            self._set_log(lines)
+            return
+        M = r.get("M")
+        warns = list(r.get("warn", []))
+        warns += [t.strip() for t in r.get("log", []) if self.WARN_RE.search(t)]
+        if est not in ("s2", "s12"):
+            warns = [t for t in warns if not t.startswith("Stage 2")]
+        if M is not None and est in ("s2", "s12") and M.get("T2") \
+                and cc.highlights_unsupported(M.get("bands", []), M.get("prm", cc.DEFAULTS)):
+            warns.append(f"Stage 2: no gray in the highlights (above {cc.HIGH_BAND:g} %) "
+                         "-- the curve only fades out there")
+        for t in dict.fromkeys(warns):
+            lines += [[(x, warn_col)] for x in self._wrap_log(t)]
+        if M is None:
+            self._set_log(lines)
+            return
+        tr = M.get("trace") or []
+        if est in ("s1", "s12") and M.get("T1") and tr:
+            conv = cc.s1_convergence(tr)
+            lines.append("")
+            names = ("Shadows", "Mids", "Highlights")
+            lines.append(f"{'Cast:':<{C0}}" + "".join(f"{n:<{C1}}" for n in names[:len(tr[-1]['x'])]))
+            row = [(" " * C0, None)]
+            for x, a in zip(tr[-1]["x"], M.get("anchors", [])):
+                L = np.log10(np.maximum(np.asarray(x, np.float64), 1e-9))
+                w = cc.cast_name(L[0] - L[1], L[2] - L[1])
+                row.append((f"{w:<{C1}}", warn_col if a["sat"] > cc.ANCHOR_SAT_WARN else None))
+            lines.append(row)
+            lines.append([(f"{'Stage 1:':<{C0}}", None),
+                          (conv, warn_col if conv == "drifting" else None)])
+        bands = M.get("bands") or []
+        if est in ("s2", "s12") and bands:
+            strip, (nok, nrej, nemp) = cc.band_strip(bands)
+            strip = strip.replace(" ", "  ")
+            lines.append("")
+            lines.append(f"{'Stage 2:':<{C0}}{nok} gray · {nrej} colored · {nemp} empty")
+            lines.append(" " * C0 + "dark" + " " * max(1, len(strip) - 10) + "bright")
+            lines.append(" " * C0 + strip)
+        if est == "picks" and M.get("picks"):
+            y0, y1 = M.get("picks_y", (0.0, 0.0))
+            lines.append("")
+            lines.append(f"{'Picks:':<{C0}}{M['picks']} point(s), Y {y0:.3f}–{y1:.3f}")
+        if self.cb_details.isChecked():
+            det = [t for t in r.get("log", []) if not self.WARN_RE.search(t)]
+            if est == "s1":
+                cut = next((i for i, t in enumerate(det) if t.startswith("Stage 2")), len(det))
+                det = det[:cut]
+            if cache_line:
+                det.append(cache_line)
+            if getattr(self, "_timing_line", None):
+                det.append(self._timing_line)
+            if det:
+                lines.append("")
+                lines += [[(t, "#8a9099")] for t in det]
         self._set_log(lines)
 
     WARN_RE = re.compile(r"Cache not used|not applied|too few|at the limit|not fully neutral|samples usable|"
@@ -4132,12 +4262,16 @@ class Main(QMainWindow):
 
     def _set_log(self, lines):
         import html
+
+        def span(t, col):
+            e = html.escape(t).replace(" ", "&nbsp;")
+            return f'<span style="color:{col};">{e}</span>' if col else e
         out = []
         for t in lines:
-            e = html.escape(t).replace(" ", "&nbsp;")
-            if self.WARN_RE.search(t):
-                e = f'<span style="color:#ff8c28;">{e}</span>'
-            out.append(e)
+            if isinstance(t, str):
+                out.append(span(t, "#ff8c28" if self.WARN_RE.search(t) else None) or "&nbsp;")
+            else:
+                out.append("".join(span(x, c) for x, c in t) or "&nbsp;")
         self.txt.clear()
         for e in out:
             self.txt.appendHtml(e)
@@ -4152,7 +4286,7 @@ class Main(QMainWindow):
         gs = fig.add_gridspec(2, 1, height_ratios=[10, 1], hspace=0.06)
         ax = fig.add_subplot(gs[0])
         rax = fig.add_subplot(gs[1], sharex=ax)
-        k = self.grp_grey.checkedId()
+        k = self._grey_k()
         neu = self.R["neutral"]
         x_lo, x_hi = self._x_range()
         if k > 0:
@@ -4208,8 +4342,20 @@ class Main(QMainWindow):
         lo = float(xs.min()) - 0.1 if len(xs) else -2.0
         return min(lo, -0.5), 0.02
 
-    def _cursor_y(self, lin):
+    def _grey_k(self):
+        est = self._est(self._plot_group())
+        b1 = self.grp_grey.button(1)
+        b1.setVisible(est == "s12")
         k = self.grp_grey.checkedId()
+        if k == 1 and est != "s12":
+            self.grp_grey.button(2).setChecked(True)
+            k = 2
+        if k == 2:
+            return 1 if est == "s1" else 2
+        return k
+
+    def _cursor_y(self, lin):
+        k = self._grey_k()
         X = lin[None]
         if k in (1, 2):
             X = cc.map_lin(X, self.R[f"curve{k}"])
@@ -4221,7 +4367,8 @@ class Main(QMainWindow):
         M = R["M"]
         cols = (COL["R"], COL["G"], COL["B"])
         self._plot_grey()
-        sup = self._support(M, cc.trim_curve(*R.get("tin", (0.0, 0.0))))
+        Tin0 = cc.trim_curve(*R.get("tin", (0.0, 0.0)))
+        sups = {1: self._support(M, Tin0, stage2=False), 2: self._support(M, Tin0)}
         fig, fc = self.figs["curve"]
         fig.clear()
         ax = fig.add_subplot()
@@ -4233,8 +4380,10 @@ class Main(QMainWindow):
             k, what = None, "original" if self._ver() == 4 else "1:1"
         else:
             trims = self._has_trims(self._plot_group())
+            if M.get("orig"):
+                k = 0
             what = ("Original" + (" + trims" if trims else "") if k == 0 else
-                    self._lut_text(self._plot_group())) if self._ver() == 3 else \
+                    self._lut_text(self._plot_group())) if self._ver() == 3 or k == 0 else \
                    {1: "Stage 1", 2: "Stage 1+2"}[k]
             if k == 0 and not trims:
                 k = None
@@ -4247,6 +4396,7 @@ class Main(QMainWindow):
             if k == 0:
                 ax.plot(v, cur[:, c], "-", c=cols[c], lw=1.4)
             else:
+                sup = sups[k]
                 self._split_line(ax, v, cur[:, c], (lv >= sup[c][0]) & (lv <= sup[c][1]), cols[c])
         ax.plot([0, 1], [0, 1], c="#aaaaaa", lw=0.6, ls=":" if k is not None else "-")
         ax.set_xlim(0, 1); ax.set_ylim(0, 1); ax.set_aspect("equal")
@@ -4262,12 +4412,16 @@ class Main(QMainWindow):
         x_lo, x_hi = self._x_range()
         xx = np.logspace(x_lo, 0, 400).astype(np.float32)
         X3 = np.stack([xx] * 3, -1)
-        Y1, YF = cc.map_lin(X3, R["curve1"]), cc.map_lin(X3, R["curve2"])
+        est = self._est(self._plot_group())
+        YF = cc.map_lin(X3, R["curve1" if est == "s1" else "curve2"])
+        sup = sups[1 if est == "s1" else 2]
+        Y1 = cc.map_lin(X3, R["curve1"]) if est == "s12" else None
         lx = np.log10(xx)
         for i, c in enumerate(cc.CH):
             if not on[i]:
                 continue
-            ax.plot(lx, np.log10(np.maximum(Y1[:, i], 1e-7) / xx), "-", c=cols[i], lw=0.8, alpha=0.45)
+            if Y1 is not None:
+                ax.plot(lx, np.log10(np.maximum(Y1[:, i], 1e-7) / xx), "-", c=cols[i], lw=0.8, alpha=0.45)
             self._split_line(ax, lx, np.log10(np.maximum(YF[:, i], 1e-7) / xx),
                              (lx >= sup[i][0]) & (lx <= sup[i][1]), cols[i], label=c)
         tr = M.get("trace") or []
@@ -4305,7 +4459,7 @@ class Main(QMainWindow):
         self._hover_draw()
 
     @staticmethod
-    def _support(M, Tin=None):
+    def _support(M, Tin=None, stage2=True):
         if M.get("imported"):
             return [(-7.0, 1.0)] * 3
         xx = np.logspace(-4, 0, 2000).astype(np.float32)
@@ -4316,7 +4470,7 @@ class Main(QMainWindow):
                 lo, hi = M["T1"][c]["lo"], M["T1"][c]["hi"]
             else:
                 lo, hi = np.inf, -np.inf
-            T2 = M.get("T2")
+            T2 = M.get("T2") if stage2 else None
             if T2 and len(T2[c]["u"]) >= 2:
                 ly = np.log10(np.maximum(Y1[:, i], 1e-12))
                 ly = np.maximum.accumulate(ly)
@@ -4719,8 +4873,8 @@ class Main(QMainWindow):
             ("w", "split line: off -> Original | Corrected -> Corrected | Original"),
             ("", "  drag the line with the mouse"),
             ("O (hold)", "original only"),
-            ("v", "preview with the next group (changes nothing; a new gray pick"),
-            ("", "  switches back to the own group)"),
+            ("v", "preview with the next group (changes nothing; any change to the"),
+            ("", "  group's settings switches back to the own group)"),
             ("g", "gray pixels: off / anchors / clusters / rejected / all"),
             ("Drag in the vectorscope", "with only “In” shown: in trim (before the estimator);"),
             ("", "  with only “Out” shown: out trim.  Esc while dragging: cancel"),
@@ -4804,6 +4958,7 @@ class Main(QMainWindow):
         if g == cc.GROUP_OFF or self.A is None:
             return
         self._gset(g)["s2_tol"] = TOL_CHOICES[i]
+        self._end_preview(g)
         self._save_state()
         self._focus = g
         self._refit_now()
@@ -4813,6 +4968,7 @@ class Main(QMainWindow):
         if g == cc.GROUP_OFF or self.A is None:
             return
         self._gset(g)["passes"] = PASS_CHOICES[i]
+        self._end_preview(g)
         self._save_state()
         self._focus = g
         self._refit_now()
@@ -4834,6 +4990,9 @@ class Main(QMainWindow):
         self.cmb_ver.blockSignals(True)
         self.cmb_ver.setCurrentIndex(int(np.clip(s.get("display", 3), 1, 4)) - 1)
         self.cmb_ver.blockSignals(False)
+        self.cb_details.blockSignals(True)
+        self.cb_details.setChecked(bool(s.get("log_details", False)))
+        self.cb_details.blockSignals(False)
         g = int(s.get("grey_plot", 2))
         if self.grp_grey.button(g) is not None:
             self.grp_grey.button(g).setChecked(True)
@@ -4866,6 +5025,7 @@ class Main(QMainWindow):
         s["view_sat"] = self.sl_sat.value()
         s["display"] = self._ver()
         s["grey_plot"] = self.grp_grey.checkedId()
+        s["log_details"] = self.cb_details.isChecked()
         s["curves_rgb"] = [cb.isChecked() for cb in self.cb_rgb]
         s["scope_gain"] = self.scope.gain_i
         s["scope_show"] = list(self.scope.show)
