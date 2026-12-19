@@ -2,6 +2,7 @@
 # cineColorQt writes this on exit: last folder, view, window, analysis area.
 # It is created on first start, so nothing is missing without it.
 cineColorQt_settings.json
+*_settings.json
 
 # Cache, state and LUTs belong next to the material, not here.
 _cineColor/

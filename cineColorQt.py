@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 import cv2
 import numpy as np
 
-from PyQt5.QtCore import (Qt, QThread, pyqtSignal, QRect, QRectF, QPointF, QEvent, QTimer,
+from PyQt5.QtCore import (Qt, QThread, pyqtSignal, QPoint, QRect, QRectF, QPointF, QEvent, QTimer,
                           QItemSelection, QItemSelectionModel,
                           QSize)
 from PyQt5.QtGui import QColor, QPainter, QPen, QImage, QIcon, QPixmap, QPolygonF, QBrush, QCursor
@@ -41,9 +41,30 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 
 import cinecolorcore as cc
-from colorui import ColorCanvas, SceneBar, split_col, place_window, apply_dark, scale_font
+import cinemedia as cm
+import colorui
 
-VERSION = "4.2"
+VERSION = "4.4"
+
+def _version(mod):
+    try:
+        return tuple(int(v) for v in str(getattr(mod, "VERSION", "0")).split(".")[:2])
+    except ValueError:
+        return (0,)
+
+_NEED = ((cc, (4, 4)), (colorui, (4, 4)), (cm, (1, 0)))
+_old = ["%s  (version %s, %s or newer needed)"
+        % (getattr(m, "__file__", m.__name__), getattr(m, "VERSION", "none"),
+           ".".join(str(v) for v in need))
+        for m, need in _NEED if _version(m) < need]
+if _old:
+    _text = ("cineColorQt: older files were loaded -- replace them with the ones delivered "
+             "with cineColorQt, or remove the old copies:\n   " + "\n   ".join(_old))
+    _APP = QApplication.instance() or QApplication(sys.argv)
+    QMessageBox.critical(None, "cineColorQt", _text)
+    sys.exit("\n" + _text + "\n")
+
+from colorui import ColorCanvas, SceneBar, split_col, place_window, apply_dark, scale_font
 SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "cineColorQt_settings.json")
 SCOPE_PIX = 60000
@@ -91,10 +112,21 @@ def export_frame(path, curve, depth):
 TOL_CHOICES = (0.02, 0.03, 0.04, 0.05, 0.06, 0.08, 0.10, 0.12)
 THUMB_W, THUMB_H = 64, 48
 RANGE_RE = re.compile(r"^csample_\d+-\d+(?:_.*)?\.cube$", re.I)
+OWN_FRAME_RE = re.compile(r"^frame_\d{8}\.(tif|png|jpg)$", re.I)
 
 def file_safe(name):
     return re.sub(r'[\\/:*?"<>|]', "-", name).strip(" .") or "group"
 SPLIT_COL = (255, 220, 0)
+TUNE_MODES = ("Off", "Amount", "Trim")
+TUNE_BG = (64, 64, 64)
+TUNE_OUT = (24, 24, 24)
+TUNE_GAP = 10
+TUNE_ZOOM = 1.25
+TUNE_AMOUNT_STEPS = (50, 20, 10, 5, 2, 1)
+TUNE_TRIM_STEPS = (0.10, 0.05, 0.025, 0.01, 0.005)
+TUNE_START = {"tune_amount_step": 20, "tune_trim_step": 0.05}
+TUNE_HEX = ((0, "B", (0, 1)), (60, "Mg", (1, 1)), (120, "R", (1, 0)),
+            (180, "Yl", (0, -1)), (240, "G", (-1, -1)), (300, "Cy", (-1, 0)))
 BANNER_H = 24
 ORIG_COL = (95, 98, 104)
 SCROLL_CSS = """
@@ -123,10 +155,6 @@ def play_icon(kind, col):
     return QIcon(pm)
 
 PLAY_COL, PLAY_ON = (200, 200, 200), (255, 176, 0)
-
-def frame_no(name):
-    m = re.search(r"(\d+)\s*$", os.path.splitext(os.path.basename(name))[0])
-    return int(m.group(1)) if m else None
 
 def shadow_curve(v, ev):
     if ev <= 0:
@@ -168,6 +196,8 @@ def apply_curve(code, tab):
 class VCanvas(ColorCanvas):
     viewChanged = pyqtSignal()
     hoverAt = pyqtSignal(object)
+    tuneMouse = pyqtSignal(str, float, float, int, int)
+    resized = pyqtSignal()
 
     def __init__(self, label):
         super().__init__()
@@ -184,6 +214,8 @@ class VCanvas(ColorCanvas):
         self.pick_px = 18
         self.area = None
         self._area_drag = None
+        self.tune = False
+        self.tiles = []
 
     pickAt = pyqtSignal(object)
     AREA_GRAB = 8
@@ -214,11 +246,27 @@ class VCanvas(ColorCanvas):
         else:
             self.setCursor(Qt.SizeFDiagCursor if h in ("tl", "br") else Qt.SizeBDiagCursor)
 
+    def _tune_emit(self, kind, ev, delta=0):
+        pos = ev.pos()
+        p = self.to_image(pos.x(), pos.y()) or (pos.x(), pos.y())
+        self.tuneMouse.emit(kind, float(p[0]), float(p[1]), int(ev.modifiers()), int(delta))
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self.resized.emit()
+
     def wheelEvent(self, ev):
+        if self.tune:
+            self._tune_emit("wheel", ev, ev.angleDelta().y())
+            return
         super().wheelEvent(ev)
         self.viewChanged.emit()
 
     def mousePressEvent(self, ev):
+        if self.tune:
+            if ev.button() == Qt.LeftButton:
+                self._tune_emit("press", ev)
+            return
         if ev.button() == Qt.LeftButton and self.area is not None and not self._near_split(ev.x()):
             h = self._area_hit(ev.x(), ev.y())
             if h is not None:
@@ -231,6 +279,9 @@ class VCanvas(ColorCanvas):
         super().mousePressEvent(ev)
 
     def mouseMoveEvent(self, ev):
+        if self.tune:
+            self._tune_emit("move", ev)
+            return
         if self._area_drag is not None:
             h, (px, py), (y0, y1, x0, x1) = self._area_drag
             W, H = self._size
@@ -262,10 +313,20 @@ class VCanvas(ColorCanvas):
         self.hoverAt.emit(self.to_image(ev.x(), ev.y()))
 
     def mouseReleaseEvent(self, ev):
+        if self.tune:
+            if ev.button() == Qt.LeftButton:
+                self._tune_emit("release", ev)
+            elif ev.button() == Qt.RightButton:
+                self._tune_emit("rrelease", ev)
+            return
         self._area_drag = None
         super().mouseReleaseEvent(ev)
 
     def mouseDoubleClickEvent(self, ev):
+        if self.tune:
+            if ev.button() == Qt.LeftButton:
+                self._tune_emit("dbl", ev)
+            return
         super().mouseDoubleClickEvent(ev)
         self.viewChanged.emit()
 
@@ -293,6 +354,10 @@ class VCanvas(ColorCanvas):
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
+        if self.tune:
+            self._paint_tiles(p)
+            self._paint_banner(p)
+            return
         half = max(3.0, self.pick_px * self.scale() / 2)
         for ix, iy, on in self.marks:
             sx, sy = self.to_screen(ix, iy)
@@ -314,6 +379,32 @@ class VCanvas(ColorCanvas):
                 p.setPen(QPen(col, w, Qt.DashLine if col.red() == 0 else Qt.SolidLine))
                 p.drawRect(QRectF(sx - half, sy - half, 2 * half, 2 * half))
         self._paint_banner(p)
+
+    def _paint_tiles(self, p):
+        f = p.font()
+        for poly, center, label, (lx, ly) in self.tiles:
+            if center:
+                pts = QPolygonF([QPointF(*self.to_screen(x, y)) for x, y in poly])
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(QColor(235, 235, 235), 2))
+                p.drawPolygon(pts)
+            if not label:
+                continue
+            f.setBold(center)
+            p.setFont(f)
+            fm = p.fontMetrics()
+            sx, sy = self.to_screen(lx, ly)
+            rows = label.split("\n")
+            for i, txt in enumerate(rows):
+                x = sx - fm.horizontalAdvance(txt) / 2
+                y = sy - (len(rows) - 1 - i) * fm.height()
+                p.setPen(QColor(0, 0, 0))
+                for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    p.drawText(QPointF(x + dx, y + dy), txt)
+                p.setPen(QColor(255, 255, 255))
+                p.drawText(QPointF(x, y), txt)
+        f.setBold(False)
+        p.setFont(f)
 
     def _paint_banner(self, p):
         if not self.banner and not self.busy:
@@ -943,6 +1034,16 @@ class Main(QMainWindow):
         self.split_x = 0.5
         self._ab = None
         self._hover = None
+        self._tune = 0
+        self._tv = None
+        self._tstep = {1: 0, 2: 0}
+        self._tgeo = None
+        self._tdrag = None
+        self._thov = -1
+        self._ttab_key, self._ttab = None, None
+        self._tclick = QTimer(self)
+        self._tclick.setSingleShot(True)
+        self._tclick.timeout.connect(lambda: self._tune and self._tune_step(1))
         self._build()
         self._apply_settings()
         start = path or self.settings.get("folder")
@@ -1055,6 +1156,25 @@ class Main(QMainWindow):
         self.cmb_split.currentIndexChanged.connect(lambda *_: self._compose_show())
         top.addWidget(self.cmb_split)
         top.addSpacing(8)
+        top.addWidget(QLabel("Tune:"))
+        self.cmb_tune = QComboBox()
+        self.cmb_tune.addItems(TUNE_MODES)
+        self.cmb_tune.setFocusPolicy(Qt.NoFocus)
+        self.cmb_tune.setToolTip(
+            "Variants of the group's correction side by side, the current setting in the\n"
+            "middle (T: off -> Amount -> Trim -> off, Shift+T backwards, Esc: off).\n"
+            "Amount: a row, one step less / more on either side.\n"
+            "Trim: the out trim one step towards each color, every neighbor where its\n"
+            "color lies in the vectorscope (step 0.05 decades = a CC05 filter).\n"
+            "Click a neighbor: take its value -- Shift+click: and a smaller step,\n"
+            "Ctrl+click: and a larger step.\n"
+            "Middle tile: left click a smaller step, right click a larger one (the value\n"
+            "stays); drag pans, the wheel zooms (all tiles alike), double click: the whole\n"
+            "frame. Hold O: the middle shows the original.\n"
+            "At the ends of the range the outer tiles stop at the limit.")
+        self.cmb_tune.currentIndexChanged.connect(self._tune_set)
+        top.addWidget(self.cmb_tune)
+        top.addSpacing(8)
         top.addWidget(QLabel("Preview:"))
         self.cmb_prev = QComboBox()
         self.cmb_prev.addItem("own group")
@@ -1090,6 +1210,8 @@ class Main(QMainWindow):
         self.cv.customContextMenuRequested.connect(lambda pos: self._image_menu(self.cv, pos))
         self.cv.pickAt.connect(self._pick_at)
         self.cv.splitMoved.connect(self._split_moved)
+        self.cv.tuneMouse.connect(self._tune_mouse)
+        self.cv.resized.connect(lambda: self._tune and self._tune_render())
         left.addWidget(self.cv, 3)
 
         nav = QHBoxLayout()
@@ -1207,12 +1329,14 @@ class Main(QMainWindow):
         side = QVBoxLayout(sidew); side.setContentsMargins(0, 0, 0, 0); side.setSpacing(6)
         t = QLabel("Groups"); t.setStyleSheet("font-weight: bold;")
         side.addWidget(t)
-        self.tbl_g = QTableWidget(0, 7)
-        self.tbl_g.setHorizontalHeaderLabels(["Group", "m", "Seg.", "Frames", "Est.", "Picks", "State"])
-        self.tbl_g.horizontalHeaderItem(1).setToolTip("m: manual correction (in or out trim not zero) --\n"
+        self.tbl_g = QTableWidget(0, 8)
+        self.tbl_g.setHorizontalHeaderLabels(["Group", "Ver.", "m", "Seg.", "Frames", "Est.", "Picks", "State"])
+        self.tbl_g.horizontalHeaderItem(1).setToolTip("Version shown / number of versions of the group\n"
+                                                      "(Ctrl+Y new, Ctrl+B / Ctrl+N previous / next); –: only one")
+        self.tbl_g.horizontalHeaderItem(2).setToolTip("m: manual correction (in or out trim not zero) --\n"
                                                       "grey while switched off; –: none")
-        self.tbl_g.horizontalHeaderItem(4).setToolTip("Estimator of the group")
-        self.tbl_g.horizontalHeaderItem(5).setToolTip("Gray picks of the group's current version --\n"
+        self.tbl_g.horizontalHeaderItem(5).setToolTip("Estimator of the group")
+        self.tbl_g.horizontalHeaderItem(6).setToolTip("Gray picks of the group's current version --\n"
                                                       "grey while another estimator than “Picks” is chosen")
         self.tbl_g.verticalHeader().setVisible(False)
         self.tbl_g.verticalHeader().setDefaultSectionSize(self.fontMetrics().height() + 6)
@@ -1221,8 +1345,9 @@ class Main(QMainWindow):
         self.tbl_g.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tbl_g.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.tbl_g.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.tbl_g.horizontalHeader().setSectionResizeMode(1, QHeaderView.Fixed)
-        self.tbl_g.setColumnWidth(1, self.fontMetrics().horizontalAdvance("m") + 14)
+        self.tbl_g.horizontalHeader().setSectionResizeMode(2, QHeaderView.Fixed)
+        self.tbl_g.setColumnWidth(2, self.fontMetrics().horizontalAdvance("m") + 14)
+        self.tbl_g.setTextElideMode(Qt.ElideRight)
         self.tbl_g.setToolTip("Click: go to the group's first segment. The filter of the segment list stays;\n"
                               "only if the group is not shown there (hidden by another filter, or empty)\n"
                               "the list is filtered to it.\n"
@@ -1279,6 +1404,8 @@ class Main(QMainWindow):
                      "with the LUT of its own group (1:1 unchanged), as the LUT export would\n"
                      "give it. Only the frames of the segment list filter (all or one group).\n"
                      "All frames in one folder, or one subfolder per segment (scenes for cineFlow).\n"
+                     "Files: frame_<frame number, 8 digits>; frames of an earlier export in the\n"
+                     "target are replaced (asked first).\n"
                      "TIFF / PNG 16 bit uncompressed, JPEG 8 bit quality 95; an ICC profile\n"
                      "of the input files (DaVinci: Rec. 709) goes along.\n"
                      "Stale groups are computed first.")
@@ -1431,7 +1558,7 @@ class Main(QMainWindow):
         self._picks_changed()
 
     def _image_menu(self, canvas, pos):
-        if not self.names:
+        if not self.names or self._tune:
             return
         m = QMenu(self)
         i = self._pick_near(canvas, pos) if canvas._size is not None else None
@@ -1689,28 +1816,72 @@ class Main(QMainWindow):
             return
         folder = os.path.dirname(os.path.abspath(files[0]))
         same = [os.path.basename(p) for p in files if os.path.dirname(os.path.abspath(p)) == folder]
-        names, fam = cc.image_family(same)
         other = len(files) - len(same)
-        if not names:
+        lay = cc.selection(folder, same)
+        if lay.mode == "empty":
+            vid = any(cm.is_video(p) for p in files)
             QMessageBox.information(self, "cineColorQt",
-                                    "No images (TIFF/PNG/JPEG) and no .cube among the dropped files.")
+                                    "No images (TIFF/PNG/JPEG) and no .cube among the dropped files."
+                                    + ("\ncineColor reads image folders only, no video files." if vid else ""))
             return
-        self.open_folder(folder, names, fam)
+        res = self._check_material(lay)
+        if res is None:
+            return
+        names, fam, notes = res
+        self.open_folder(folder, names, fam, notes)
         if other or len(names) < len(same):
             self.status.showMessage(
                 f"Selection: {len(names)} files from {folder}"
                 + (f" -- {other} file(s) from other folders ignored" if other else "")
                 + (f" -- {len(same) - len(names)} other file(s) ignored" if len(names) < len(same) else ""))
 
-    def open_folder(self, folder, names=None, fam=None):
-        self._ot_start()
+    def _scan_folder(self, folder):
+        lay = cm.scan(folder)
+        if lay.mode == "loose":
+            box = QMessageBox(QMessageBox.Warning, "cineColorQt", lay.loose_message(), parent=self)
+            flat = box.addButton(f"Use only the {len(lay.loose)} frame(s) in the folder",
+                                 QMessageBox.AcceptRole)
+            box.addButton(QMessageBox.Cancel)
+            box.setDefaultButton(QMessageBox.Cancel)
+            box.exec_()
+            if box.clickedButton() is not flat:
+                return None
+            lay = lay.as_flat()
+        if lay.mode == "empty" or not any(c.kind == "images" for c in lay.containers):
+            QMessageBox.warning(self, "cineColorQt",
+                                f"No images (TIFF/PNG/JPEG) in {folder} or in its scene folders"
+                                + ("\n-- cineColor reads image folders only, no video files."
+                                   if lay.has_video else ""))
+            return None
+        return self._check_material(lay)
+
+    def _check_material(self, lay):
+        names, fam, notes, issues = cc.material(lay)
+        bad = [i for i in issues if i.kind in ("no_number", "duplicate", "overlap")]
+        if bad:
+            QMessageBox.warning(
+                self, "cineColorQt",
+                f"{lay.path} cannot be opened:\n\n"
+                + "\n".join("• " + i.message for i in bad[:8])
+                + (f"\n• … {len(bad) - 8} more" if len(bad) > 8 else "")
+                + "\n\ncineColor needs a unique frame number at the end of every file name,\n"
+                  "as DaVinci writes it (e.g. Frame_00012345.tif) -- gaps are fine.")
+            return None
+        notes += [i.message for i in issues if i.kind == "order"]
+        return names, fam, notes
+
+    def open_folder(self, folder, names=None, fam=None, notes=None):
         sel = names is not None
         if not sel:
-            names, fam = cc.list_images(folder)
+            res = self._scan_folder(folder)
+            if res is None:
+                return
+            names, fam, notes = res
+        self._ot_start()
         self._ot("list")
-        if not names:
-            QMessageBox.warning(self, "cineColorQt", f"No images (TIFF/PNG/JPEG) in {folder}")
-            return
+        self._media_notes = list(notes or [])
+        for t in self._media_notes:
+            print("[cineColorQt]", t)
         if self._aw is not None and self._aw.isRunning():
             self._aw.stop()
             self._aw.wait()
@@ -1765,9 +1936,11 @@ class Main(QMainWindow):
         self.nofit = st["nofit"]
         self.edges = st["edges"]
         self._edges_ui()
-        self.fno = [frame_no(n) for n in names]
+        self.fno = [cm.frame_number(n) for n in names]
+        ndir = len({os.path.dirname(n) for n in names})
         self.lbl_src.setText(f"Selection: {len(names)} files from {folder}  (not saved)" if sel
-                             else f"{folder}   ({len(names)} {fam.upper()})")
+                             else f"{folder}   ({len(names)} {fam.upper()}"
+                             + (f" in {ndir} scene folders)" if ndir > 1 else ")"))
         self.slider.blockSignals(True)
         self.slider.setRange(0, len(names) - 1)
         self.slider.setValue(0)
@@ -1889,11 +2062,8 @@ class Main(QMainWindow):
                                  f"(not cached)")
         self.bar.set_warn(cc.warn_flags(A))
         self._ot("flags")
-        force = []
-        if self.sel:
-            force = [i for i in range(len(self.fno) - 1)
-                     if self.fno[i] is None or self.fno[i + 1] is None
-                     or self.fno[i + 1] != self.fno[i] + 1]
+        force = [i for i in range(len(self.fno) - 1) if self.fno[i + 1] != self.fno[i] + 1]
+        force = sorted(set(force) | set(cc.dir_cuts(self.names)))
         self.auto_scenes, _cuts, self.auto_unstable = cc.scenes_from(A, force_cuts=force)
         b = self.bounds
         if b and b[0] == 0 and all(x < y for x, y in zip(b, b[1:])) and b[-1] < A["n"]:
@@ -3087,7 +3257,8 @@ class Main(QMainWindow):
                 self.settings["crop"] = list(new)
                 self._save_state()
                 self.open_folder(self.folder, None if not self.sel else self.names,
-                                 None if not self.sel else self.fam)
+                                 None if not self.sel else self.fam,
+                                 None if not self.sel else self._media_notes)
                 return
         self.status.showMessage("")
         self._redraw()
@@ -3201,7 +3372,7 @@ class Main(QMainWindow):
         return c
 
     def _want_full(self):
-        return self.cv_in._size is not None and self.cv_in.scale() > 0.5
+        return not self._tune and self.cv_in._size is not None and self.cv_in.scale() > 0.5
 
     def _redraw(self, *_):
         if not self.names:
@@ -3211,6 +3382,41 @@ class Main(QMainWindow):
         size = (hc.shape[1] * 2, hc.shape[0] * 2)
         if not hasattr(self, "tab_in"):
             self._make_tables()
+        if self._tune:
+            self._tune_render()
+            self.cv.marks = []
+        else:
+            self._redraw_frame(p, hc, size)
+        if not self._play_dir:
+            self._update_scope()
+        j = self._scene_of(p)
+        sc = ""
+        if self.scenes:
+            a0, b0 = self.scenes[j]
+            sc = f"Segment {j + 1}/{len(self.scenes)}: {a0}–{b0 - 1}  [{self._group(j)}" + \
+                ("" if self._infit(j) or self._group(j) == cc.GROUP_OFF else ", not in fit") + "]"
+        self.lbl_frame.setText(f"{self.names[p]}   {p + 1}/{len(self.names)}")
+        self.lbl_seg.setText(sc)
+        self.slider.blockSignals(True); self.slider.setValue(p); self.slider.blockSignals(False)
+        self.bar.set_idx(p)
+        if self.bar.cur != j:
+            self.bar.cur = j
+            self.bar.update()
+            self._mark_row(j)
+        key = (self._panel_group(), self._plot_group(), self._cur_group() if self._preview() else None,
+               self._ver(), self._stage(),
+               self._shown_group() == cc.GROUP_OFF)
+        if self._plotted != key:
+            old = self._plotted
+            self._plotted = key
+            if old is None or old[0] != key[0]:
+                self._group_panel_update()
+                self._report()
+                self._fill_groups()
+            if self.R is not None:
+                self._plot()
+
+    def _redraw_frame(self, p, hc, size):
         self._shown_full = self._want_full()
         src = self._full_code(p, size) if self._shown_full else hc
         a = apply_curve(src, self._tabs_in()[0])
@@ -3241,39 +3447,419 @@ class Main(QMainWindow):
         self._ab = (a, b, size)
         self._compose_show()
         self.cv.marks = self._pick_marks()
-        if not self._play_dir:
+
+    def _tune_steps(self, mode):
+        if mode == 1:
+            base, key, lo, hi = TUNE_AMOUNT_STEPS, "tune_amount_step", 1, self.sl_amount.maximum()
+        else:
+            base, key, lo, hi = TUNE_TRIM_STEPS, "tune_trim_step", 0.001, self.sp_trim["trim_rg"].maximum()
+        try:
+            v = float(self.settings.get(key, TUNE_START[key]))
+        except (TypeError, ValueError):
+            v = TUNE_START[key]
+        v = min(max(v, lo), hi)
+        v = int(round(v)) if mode == 1 else round(v, 3)
+        steps = tuple(sorted(set(base) | {v}, reverse=True))
+        return steps, steps.index(v)
+
+    def _tune_why(self, mode):
+        g = self._panel_group() if self.scenes else None
+        r = self.RG.get(g) if g else None
+        if not self.names or not self.scenes:
+            return "open a film first"
+        if self._area_on():
+            return "hide the analysis area first (5)"
+        if g == cc.GROUP_OFF:
+            return "this segment is 1:1 -- no correction to tune"
+        if r is None or r.get("M") is None or "raw1" not in r:
+            return f"no fit for “{g}” yet"
+        if mode == 1 and self._est(g) == "orig":
+            return "Amount has no effect with the estimator “Original” -- use Trim"
+        return None
+
+    def _tune_ok(self, mode, quiet=False):
+        why = self._tune_why(mode)
+        if why and not quiet:
+            self.status.showMessage("Tune: " + why)
+        return why is None
+
+    def _tune_set(self, m):
+        m = int(m)
+        if m == self._tune:
+            return
+        if m and not self._tune_ok(m):
+            self.cmb_tune.blockSignals(True)
+            self.cmb_tune.setCurrentIndex(self._tune)
+            self.cmb_tune.blockSignals(False)
+            return
+        if m and not self._tune:
+            self._tune_keep = (self.cv.z, QPoint(self.cv.pan))
+            self.cv.z, self.cv.pan = None, QPoint(0, 0)
+            self._tv = None
+            self._tstep = {m: self._tune_steps(m)[1] for m in (1, 2)}
+            self._end_preview(self._panel_group(), quiet=True)
+            self._hover_at(None)
+        elif not m:
+            self.cv.z, self.cv.pan = getattr(self, "_tune_keep", (None, QPoint(0, 0)))
+            self.cv.tiles = []
+            self.cv.unsetCursor()
+            self._tgeo = None
+        self._tune = m
+        self.cv.tune = bool(m)
+        self._tdrag, self._thov = None, -1
+        self.status.showMessage(
+            "Tune: click a neighbor to take its value, Shift / Ctrl+click: and a smaller / larger step -- "
+            "middle: drag pans, wheel zooms, double click: whole frame -- Esc: off" if m else "")
+        self._redraw()
+
+    def _tune_values(self, g):
+        gs = self._gset(g)
+        if self._tune == 1:
+            a, st = int(round(gs["amount"] * 100)), self._tune_steps(1)[0][self._tstep[1]]
+            top = self.sl_amount.maximum()
+            out = [int(np.clip(a + k * st, 0, top)) for k in (-2, -1, 0, 1, 2)]
+            for side in ((1, 0), (3, 4)):
+                prev = out[2]
+                for i in side:
+                    if out[i] == prev:
+                        out[i] = None
+                    else:
+                        prev = out[i]
+            return out
+        lim = self.sp_trim["trim_rg"].maximum()
+        rg, bg, d = gs["trim_rg"], gs["trim_bg"], self._tune_steps(2)[0][self._tstep[2]]
+        out, seen = [(rg, bg)], {(round(rg, 3), round(bg, 3))}
+        for _, _, (u, v) in TUNE_HEX:
+            q = (round(float(np.clip(rg + u * d, -lim, lim)), 3) + 0.0,
+                 round(float(np.clip(bg + v * d, -lim, lim)), 3) + 0.0)
+            out.append(None if q in seen else q)
+            seen.add(q)
+        return out
+
+    def _tune_geom(self, Wc, Hc, W, H):
+        gap, mrg = TUNE_GAP, 12
+        Wu, Hu = Wc - 2 * mrg, Hc - BANNER_H - 2 * mrg
+        cx0, cy0 = Wc / 2.0, BANNER_H + mrg + Hu / 2.0
+        tiles = []
+        if self._tune == 1:
+            tw = (Wu - 4 * gap) / 5.0
+            th = tw * H / W
+            if th > Hu:
+                th, tw = Hu, Hu * W / H
+            tw, th = max(8, int(tw)), max(8, int(th))
+            x = cx0 - (5 * tw + 4 * gap) / 2.0
+            y0 = int(round(cy0 - th / 2.0))
+            for k in range(5):
+                x0 = int(round(x + k * (tw + gap)))
+                tiles.append({"x0": x0, "y0": y0, "mask": None, "center": k == 2, "name": "",
+                              "poly": [(x0, y0), (x0 + tw, y0), (x0 + tw, y0 + th), (x0, y0 + th)],
+                              "lab": (x0 + tw / 2.0, y0 + th - 8)})
+            return tiles, tw, th
+        s3 = np.sqrt(3.0)
+        R = max(8.0, min((Wu - 2 * gap) / (3 * s3), (Hu - s3 * gap) / 5.0))
+        tw, th = int(round(s3 * R)), int(round(2 * R))
+        ang = np.radians([90, 150, 210, 270, 330, 30])
+        poly0 = np.stack([tw / 2.0 + R * np.cos(ang), th / 2.0 - R * np.sin(ang)], -1)
+        mk = np.zeros((th, tw), np.uint8)
+        cv2.fillPoly(mk, [np.round(poly0).astype(np.int32)], 1)
+        mask = mk.astype(bool)
+        D = s3 * R + gap
+        cen = [(cx0, cy0, "")] + [(cx0 + D * np.cos(np.radians(a)), cy0 - D * np.sin(np.radians(a)), n)
+                                  for a, n, _ in TUNE_HEX]
+        for k, (cx, cy, n) in enumerate(cen):
+            x0, y0 = int(round(cx - tw / 2.0)), int(round(cy - th / 2.0))
+            tiles.append({"x0": x0, "y0": y0, "mask": mask, "center": k == 0, "name": n,
+                          "poly": [(x0 + px, y0 + py) for px, py in poly0],
+                          "lab": (x0 + tw / 2.0, y0 + th / 2.0 + 0.62 * R)})
+        return tiles, tw, th
+
+    def _tune_view(self, W, H, tw, th):
+        if self._tv is None:
+            self._tv = [W / 2.0, H / 2.0, 1.0]
+        fit = min(tw / W, th / H)
+        self._tv[2] = float(np.clip(self._tv[2], 1.0, max(1.0, 1.0 / fit)))
+        s = fit * self._tv[2]
+        for i, (L, t) in enumerate(((W, tw), (H, th))):
+            e = t / (2.0 * s)
+            self._tv[i] = L / 2.0 if 2 * e >= L else float(np.clip(self._tv[i], e, L - e))
+        return self._tv[0], self._tv[1], s
+
+    def _tune_source(self, tw, th, W, H, cx, cy, s):
+        p = self.idx
+        full = s > 0.5
+        src = self._full_code(p, (W, H)) if full else self._half_code(p)
+        f = 1 if full else 2
+        if self.flip:
+            src = src[::-1]
+        out = np.full((th, tw, 3), -1.0, np.float32)
+        X0, Y0 = cx - tw / (2.0 * s), cy - th / (2.0 * s)
+        x0c, y0c = max(0.0, X0), max(0.0, Y0)
+        x1c, y1c = min(float(W), X0 + tw / s), min(float(H), Y0 + th / s)
+        dx0, dy0 = int(round((x0c - X0) * s)), int(round((y0c - Y0) * s))
+        dx1, dy1 = min(tw, int(round((x1c - X0) * s))), min(th, int(round((y1c - Y0) * s)))
+        sx0, sy0 = int(x0c / f), int(y0c / f)
+        sx1 = min(src.shape[1], max(sx0 + 1, int(np.ceil(x1c / f))))
+        sy1 = min(src.shape[0], max(sy0 + 1, int(np.ceil(y1c / f))))
+        if dx1 > dx0 and dy1 > dy0 and sx1 > sx0 and sy1 > sy0:
+            crop = np.ascontiguousarray(src[sy0:sy1, sx0:sx1])
+            shrink = dx1 - dx0 < crop.shape[1]
+            out[dy0:dy1, dx0:dx1] = cv2.resize(crop, (dx1 - dx0, dy1 - dy0),
+                                               interpolation=cv2.INTER_AREA if shrink else cv2.INTER_LINEAR)
+        return out
+
+    def _tune_tables(self, g, vals, k):
+        white, black, ev = self._view()
+        r = self.RG[g]
+        key = (g, self._tune, tuple(vals), k, white, black, ev, id(r), self._adj_sig(g))
+        if self._ttab_key == key:
+            return self._ttab
+        gs = self._gs_eff(g)
+        tabs = []
+        for v in vals:
+            if v is None:
+                tabs.append(None)
+                continue
+            gv = dict(gs, amount=v / 100.0) if self._tune == 1 else \
+                dict(gs, trim_rg=v[0], trim_bg=v[1], trim_on=True)
+            cur = group_curves(r, gv, self.edges)
+            tabs.append(u8(view_curve(cur[f"disp{k}"], white, black, ev)))
+        self._ttab_key, self._ttab = key, tabs
+        return tabs
+
+    @staticmethod
+    def _tune_paste(comp, img, t):
+        Hc, Wc = comp.shape[:2]
+        h, w = img.shape[:2]
+        x0, y0 = t["x0"], t["y0"]
+        a, b = max(0, -x0), max(0, -y0)
+        c, d = min(w, Wc - x0), min(h, Hc - y0)
+        if c <= a or d <= b:
+            return
+        dst = comp[y0 + b:y0 + d, x0 + a:x0 + c]
+        part = img[b:d, a:c]
+        if t["mask"] is None:
+            dst[:] = part
+        else:
+            m = t["mask"][b:d, a:c]
+            dst[m] = part[m]
+
+    def _tune_render(self):
+        cv = self.cv
+        Wc, Hc = cv.width(), cv.height()
+        if not self.names or Wc < 80 or Hc < 80 + BANNER_H:
+            return
+        if not hasattr(self, "tab_in"):
+            self._make_tables()
+        hc = self._half_code(self.idx)
+        W, H = hc.shape[1] * 2, hc.shape[0] * 2
+        tiles, tw, th = self._tune_geom(Wc, Hc, W, H)
+        cx, cy, s = self._tune_view(W, H, tw, th)
+        self._tgeo = {"tiles": tiles, "tw": tw, "th": th, "W": W, "H": H, "s": s}
+        g = self._panel_group()
+        why = self._tune_why(self._tune)
+        ci = next(i for i, t in enumerate(tiles) if t["center"])
+        if why is None:
+            vals = self._tune_values(g)
+            ver = self._ver()
+            k = ver if ver in (1, 2) else self._lut(g)
+            tabs = list(self._tune_tables(g, vals, k))
+        else:
+            vals, tabs = [None] * len(tiles), [None] * len(tiles)
+        orig = self._hold_orig or why is not None
+        if orig:
+            tabs[ci] = self.tab_gin.get(g, (self.tab_in, None))[0] if g in getattr(self, "tab_gin", {}) \
+                else self.tab_in
+        code = self._tune_source(tw, th, W, H, cx, cy, s)
+        valid = code[..., 0] >= 0
+        code = np.clip(code, 0.0, 1.0)
+        sat = self.sl_sat.value() / 100.0
+        comp = np.empty((Hc, Wc, 3), np.uint8)
+        comp[:] = TUNE_BG
+        labels = []
+        for t, tab, v in zip(tiles, tabs, vals):
+            t["val"] = None if t["center"] or tab is None else v
+            if tab is None:
+                labels.append((t["poly"], t["center"], "", t["lab"]))
+                continue
+            img = np.ascontiguousarray(apply_curve(code, tab))
+            if sat != 1.0:
+                img = saturate(img, sat)
+            img[~valid] = TUNE_OUT
+            self._tune_paste(comp, img, t)
+            if t["center"] and orig:
+                lab = "ORIGINAL"
+            elif self._tune == 1:
+                lab = f"{v} %"
+            elif t["center"]:
+                lab = f"R/G {v[0]:+.3f}\nB/G {v[1]:+.3f}"
+            else:
+                lab = t["name"]
+            labels.append((t["poly"], t["center"], lab, t["lab"]))
+        cv.tiles = labels
+        cv.split_on = False
+        if why is not None:
+            ban = [(f"TUNE  ·  {why}", QColor(*ORIG_COL), False)]
+        elif self._tune == 1:
+            ban = [(f"TUNE  ·  {g}  ·  Amount, step {self._tune_steps(1)[0][self._tstep[1]]} %",
+                    self._group_color(g), False)]
+        else:
+            ban = [(f"TUNE  ·  {g}  ·  Trim out, step {self._tune_steps(2)[0][self._tstep[2]]:.3f} decades",
+                    self._group_color(g), False)]
+        cv.banner = ban
+        cv.set_image(comp, (Wc, Hc))
+
+    def _tune_hit(self, x, y):
+        geo = self._tgeo
+        if geo is None:
+            return None
+        tw, th = geo["tw"], geo["th"]
+        for i, t in enumerate(geo["tiles"]):
+            u, v = int(x - t["x0"]), int(y - t["y0"])
+            if 0 <= u < tw and 0 <= v < th and (t["mask"] is None or t["mask"][v, u]):
+                return i
+        return None
+
+    def _tune_mouse(self, kind, x, y, mods, delta):
+        geo = self._tgeo
+        if not self._tune or geo is None:
+            return
+        tiles = geo["tiles"]
+        hit = self._tune_hit(x, y)
+        center = hit is not None and tiles[hit]["center"]
+        if kind == "rrelease":
+            if center:
+                self._tune_step(-1)
+            return
+        if kind in ("press", "dbl"):
+            if kind == "dbl" and center:
+                self._tclick.stop()
+                self._tv = None
+                self._tdrag = None
+                self._tune_render()
+                self._update_scope()
+                return
+            self._tdrag = {"x": x, "y": y, "tile": hit, "tv": list(self._tv), "moved": False}
+            if center:
+                self.cv.setCursor(Qt.ClosedHandCursor)
+            return
+        if kind == "move":
+            d = self._tdrag
+            if d is None:
+                self._tune_hover(hit)
+                return
+            if abs(x - d["x"]) + abs(y - d["y"]) > 3:
+                d["moved"] = True
+            if d["tile"] is not None and tiles[d["tile"]]["center"] and d["moved"]:
+                self._tv[0] = d["tv"][0] - (x - d["x"]) / geo["s"]
+                self._tv[1] = d["tv"][1] - (y - d["y"]) / geo["s"]
+                self._tune_render()
+            return
+        if kind == "release":
+            d, self._tdrag = self._tdrag, None
+            self.cv.unsetCursor()
+            if d is None:
+                return
+            if d["moved"]:
+                self._update_scope()
+                return
+            if d["tile"] is not None and d["tile"] == hit and tiles[hit]["center"]:
+                self._tclick.start(QApplication.doubleClickInterval())
+            elif d["tile"] is not None and d["tile"] == hit and tiles[hit].get("val") is not None:
+                step = (1 if mods & int(Qt.ShiftModifier) else
+                        -1 if mods & int(Qt.ControlModifier) else 0)
+                self._tune_adopt(tiles[hit]["val"], step)
+            return
+        if kind == "wheel" and delta:
+            W, H, tw, th, old = geo["W"], geo["H"], geo["tw"], geo["th"], geo["s"]
+            fit = min(tw / W, th / H)
+            self._tv[2] = float(np.clip(self._tv[2] * TUNE_ZOOM ** (delta / 120.0),
+                                        1.0, max(1.0, 1.0 / fit)))
+            new = fit * self._tv[2]
+            if center:
+                t = tiles[hit]
+                for i, (m, c0) in enumerate(((x, t["x0"] + tw / 2.0), (y, t["y0"] + th / 2.0))):
+                    q = self._tv[i] + (m - c0) / old
+                    self._tv[i] = q - (m - c0) / new
+            self._tune_render()
             self._update_scope()
-        j = self._scene_of(p)
-        sc = ""
-        if self.scenes:
-            a0, b0 = self.scenes[j]
-            sc = f"Segment {j + 1}/{len(self.scenes)}: {a0}–{b0 - 1}  [{self._group(j)}" + \
-                ("" if self._infit(j) or self._group(j) == cc.GROUP_OFF else ", not in fit") + "]"
-        self.lbl_frame.setText(f"{self.names[p]}   {p + 1}/{len(self.names)}")
-        self.lbl_seg.setText(sc)
-        self.slider.blockSignals(True); self.slider.setValue(p); self.slider.blockSignals(False)
-        self.bar.set_idx(p)
-        if self.bar.cur != j:
-            self.bar.cur = j
-            self.bar.update()
-            self._mark_row(j)
-        key = (self._panel_group(), self._plot_group(), self._cur_group() if self._preview() else None,
-               self._ver(), self._stage(),
-               self._shown_group() == cc.GROUP_OFF)
-        if self._plotted != key:
-            old = self._plotted
-            self._plotted = key
-            if old is None or old[0] != key[0]:
-                self._group_panel_update()
-                self._report()
-                self._fill_groups()
-            if self.R is not None:
-                self._plot()
+
+    def _tune_hover(self, hit):
+        if hit == self._thov:
+            return
+        self._thov = hit
+        t = self._tgeo["tiles"][hit] if hit is not None else None
+        if t is None:
+            msg = ""
+        elif t["center"]:
+            msg = ("Tune: current setting -- left / right click: smaller / larger step, "
+                   "drag: pan, wheel: zoom, double click: whole frame")
+        elif t.get("val") is None:
+            msg = "Tune: out of range"
+        elif self._tune == 1:
+            msg = f"Tune: amount {t['val']} % -- click: take it, Shift / Ctrl+click: and a smaller / larger step"
+        else:
+            v = t["val"]
+            msg = (f"Tune: out trim R/G {v[0]:+.3f}, B/G {v[1]:+.3f} (towards {t['name']}) -- "
+                   "click: take it, Shift / Ctrl+click: and a smaller / larger step")
+        self.status.showMessage(msg)
+
+    def _tune_adopt(self, v, step=0):
+        if not self._tune_ok(self._tune):
+            return
+        g = self._panel_group()
+        steps = self._tune_steps(self._tune)[0]
+        self._tstep[self._tune] = int(np.clip(self._tstep[self._tune] + step, 0, len(steps) - 1))
+        if self._tune == 1:
+            self.sl_amount.setValue(int(v))
+        else:
+            self._gset(g)["trim_on"] = True
+            self.cb_trim.blockSignals(True)
+            self.cb_trim.setChecked(True)
+            self.cb_trim.blockSignals(False)
+            for key, x in zip(("trim_rg", "trim_bg"), v):
+                sp = self.sp_trim[key]
+                sp.blockSignals(True)
+                sp.setValue(x)
+                sp.blockSignals(False)
+            self._mark_trims()
+            self._group_ui_changed()
+        self._thov = -1
+        self._tune_render()
+        self._update_scope()
+        self.status.showMessage(
+            (f"Tune: amount {v} %" if self._tune == 1 else
+             f"Tune: out trim R/G {v[0]:+.3f}, B/G {v[1]:+.3f}")
+            + (" -- step now " + self._tune_step_text() if step else ""))
+
+    def _tune_step_text(self):
+        return (f"{self._tune_steps(1)[0][self._tstep[1]]} %" if self._tune == 1
+                else f"{self._tune_steps(2)[0][self._tstep[2]]:.3f}")
+
+    def _tune_step(self, step):
+        steps = self._tune_steps(self._tune)[0]
+        self._tstep[self._tune] = int(np.clip(self._tstep[self._tune] + step, 0, len(steps) - 1))
+        self._thov = -1
+        self._tune_render()
+        self.status.showMessage(f"Tune: step {self._tune_step_text()}")
+
+    def _vis_rect(self):
+        geo = self._tgeo if self._tune else None
+        if geo is None or self._tv is None:
+            return self.cv_in.visible_rect()
+        W, H, s = geo["W"], geo["H"], geo["s"]
+        ex, ey = geo["tw"] / (2.0 * s), geo["th"] / (2.0 * s)
+        a, c = max(0.0, self._tv[0] - ex), min(float(W), self._tv[0] + ex)
+        b, d = max(0.0, self._tv[1] - ey), min(float(H), self._tv[1] + ey)
+        whole = a <= 0.5 and b <= 0.5 and c >= W - 0.5 and d >= H - 0.5
+        return (a, b, c, d), whole
 
     def _split_mode(self):
         return self.cmb_split.currentIndex()
 
     def _compose_show(self):
+        if self._tune:
+            self._tune_render()
+            return
         if self._ab is None:
             return
         a, b, size = self._ab
@@ -3326,7 +3912,7 @@ class Main(QMainWindow):
         if self.cv_in._size is None:
             return
         hc = self._half_code(self.idx)
-        (a, b, c, d), whole = self.cv_in.visible_rect()
+        (a, b, c, d), whole = self._vis_rect()
         if self.flip:
             H = hc.shape[0] * 2
             b, d = H - d, H - b
@@ -3507,7 +4093,7 @@ class Main(QMainWindow):
         hc = self._half_code(self.idx)
         part = None
         if self.cv_in._size is not None:
-            (a, b, c, d), whole = self.cv_in.visible_rect()
+            (a, b, c, d), whole = self._vis_rect()
             if not whole:
                 if self.flip:
                     H = hc.shape[0] * 2
@@ -3740,35 +4326,43 @@ class Main(QMainWindow):
                 gs = self._gset(g)
                 man = "m" if (gs["trim_rg"] or gs["trim_bg"]
                               or gs["trim_in_rg"] or gs["trim_in_bg"]) else "–"
-            vals = [g, man, str(len(js)), str(nfr), lut, pk, st]
+            ver = "–"
+            if g != cc.GROUP_OFF:
+                vs, vi = self._versions(g)
+                if len(vs) > 1:
+                    ver = f"{vi + 1}/{len(vs)}"
+            vals = [g, ver, man, str(len(js)), str(nfr), lut, pk, st]
             for c, v in enumerate(vals):
                 it = t.item(i, c)
                 if it is None:
                     it = QTableWidgetItem()
                     t.setItem(i, c, it)
                 it.setText(v)
-                it.setTextAlignment((Qt.AlignRight if c in (2, 3, 5) else
-                                     Qt.AlignHCenter if c == 1 else Qt.AlignLeft) | Qt.AlignVCenter)
+                it.setTextAlignment((Qt.AlignRight if c in (3, 4, 6) else
+                                     Qt.AlignHCenter if c in (1, 2) else Qt.AlignLeft) | Qt.AlignVCenter)
                 f = it.font(); f.setBold(g == cur and c == 0); it.setFont(f)
                 it.setBackground(hl if g == cur else self.GSEL_BG if g in self._gsel else QBrush())
-                if c == 1 and man == "m":
+                if c == 2 and man == "m":
                     gsm = self._gset(g)
                     live = ((gsm["trim_rg"] or gsm["trim_bg"]) and gsm.get("trim_on", True)) \
                         or any(cc.eff_in(gsm))
                     it.setForeground(QColor(255, 140, 40) if live else QColor(130, 135, 142))
-                elif c == 5 and pk != "–" and self._est(g) != "picks":
+                elif c == 6 and pk != "–" and self._est(g) != "picks":
                     it.setForeground(QColor(130, 135, 142))
-                elif g == cur and not (c == 6 and st in ("stale", "computing", "note", "no fit")):
+                elif g == cur and not (c == 7 and st in ("stale", "computing", "note", "no fit")):
                     it.setForeground(hl_txt)
                 elif c == 0:
                     it.setForeground(self._group_color(g) if g != cc.GROUP_OFF
                                      else QColor(140, 140, 140))
-                elif c == 6 and st in ("stale", "computing", "note", "no fit"):
+                elif c == 7 and st in ("stale", "computing", "note", "no fit"):
                     it.setForeground(QColor(255, 140, 40))
                 else:
                     it.setForeground(QColor(220, 222, 226) if g != cc.GROUP_OFF
                                      else QColor(140, 140, 140))
         t.setUpdatesEnabled(True)
+        if cur in rows and cur != getattr(self, "_g_shown", None):
+            t.scrollToItem(t.item(rows.index(cur), 0), QAbstractItemView.EnsureVisible)
+        self._g_shown = cur
 
     def _lut_text(self, g, npicks=None):
         if g == cc.GROUP_OFF:
@@ -4159,6 +4753,8 @@ class Main(QMainWindow):
         if cache_line and self.A is None:
             lines.append(cache_line)
             cache_line = None
+        for t in getattr(self, "_media_notes", []):
+            lines += [[(x, warn_col)] for x in self._wrap_log("Material: " + t)]
         cur = self._panel_group() if self.scenes else cc.GROUP_ALL
         g = cc.GROUP_ALL if cur == cc.GROUP_OFF else cur
         self.lbl_log.setText(f"Log -- {g}" + (" (the 1:1 segment is compared with All)"
@@ -4175,7 +4771,7 @@ class Main(QMainWindow):
             size = f"{r['npool']} samples"
         else:
             size = f"{nfr} frames"
-        lines.append(f"{g + ':':<{C0 - 1}} " + f"{seg:<{C1}}" + size)
+        lines.append(f"{g + ':':<{C0 - 1}} " + f"{seg:<{C1 - 1}} " + size)
         items = []
         if gs["amount"] != 1 and est != "orig":
             items.append(f"amount {gs['amount'] * 100:.0f} %")
@@ -4186,7 +4782,7 @@ class Main(QMainWindow):
             items.append(f"trim out {gs['trim_rg']:+.3f}/{gs['trim_bg']:+.3f}"
                          + ("" if gs.get("trim_on", True) else " (display off)"))
         if items:
-            lines.append(" " * C0 + "".join(f"{t:<{C1}}" for t in items[:-1]) + items[-1])
+            lines.append(" " * C0 + "".join(f"{t:<{C1 - 1}} " for t in items[:-1]) + items[-1])
         state = None
         if g == cc.GROUP_ALL and nseg == 0:
             state = "empty -- not used"
@@ -4229,6 +4825,7 @@ class Main(QMainWindow):
                 w = cc.cast_name(L[0] - L[1], L[2] - L[1])
                 row.append((f"{w:<{C1}}", warn_col if a["sat"] > cc.ANCHOR_SAT_WARN else None))
             lines.append(row)
+            lines.append("")
             lines.append([(f"{'Stage 1:':<{C0}}", None),
                           (conv, warn_col if conv == "drifting" else None)])
         bands = M.get("bands") or []
@@ -4240,9 +4837,9 @@ class Main(QMainWindow):
             lines.append(" " * C0 + "dark" + " " * max(1, len(strip) - 10) + "bright")
             lines.append(" " * C0 + strip)
         if est == "picks" and M.get("picks"):
-            y0, y1 = M.get("picks_y", (0.0, 0.0))
+            y0, y1 = (float(np.log10(max(v, 1e-9))) for v in M.get("picks_y", (0.0, 0.0)))
             lines.append("")
-            lines.append(f"{'Picks:':<{C0}}{M['picks']} point(s), Y {y0:.3f}–{y1:.3f}")
+            lines.append(f"{'Picks:':<{C0}}{M['picks']} point(s), log Y {y0:.2f} … {y1:.2f}")
         if self.cb_details.isChecked():
             det = [t for t in r.get("log", []) if not self.WARN_RE.search(t)]
             if est == "s1":
@@ -4651,7 +5248,7 @@ class Main(QMainWindow):
         for j, (a, b) in enumerate(self.scenes):
             if self._seg_visible(j):
                 g = self._group(j)
-                sub = (f"{j + 1:0{width}d}_{self.fno[a]:05d}-{self.fno[b - 1]:05d}_"
+                sub = (f"{j + 1:0{width}d}_{self.fno[a]:06d}-{self.fno[b - 1]:06d}_"
                        + file_safe(g).replace(" ", "_"))
                 jobs += [(p, g, sub) for p in range(a, b)]
         if not jobs:
@@ -4682,18 +5279,50 @@ class Main(QMainWindow):
         out = QFileDialog.getExistingDirectory(self, "Export Material -- target folder", start)
         if not out:
             return
-        if os.path.normcase(os.path.realpath(out)) == os.path.normcase(os.path.realpath(self.folder)):
-            QMessageBox.warning(self, "cineColorQt", "The target folder is the image folder itself --\n"
-                                "the originals would be overwritten. Choose another folder.")
+        ro, rf = (os.path.normcase(os.path.realpath(p)) for p in (out, self.folder))
+        if ro == rf or os.path.commonpath([ro, rf]) == rf:
+            QMessageBox.warning(self, "cineColorQt", "The target folder is the image folder itself or lies\n"
+                                "inside it -- choose another folder.")
             return
         _, ext, params, depth = MATERIAL_FORMATS[fi]
-        names = [os.path.join(sub if per_seg else "", os.path.splitext(self.names[p])[0] + ext)
+        names = [os.path.join(sub if per_seg else "", cm.frame_name(self.fno[p], ext))
                  for p, _, sub in jobs]
-        exist = sum(os.path.exists(os.path.join(out, n)) for n in names)
-        if exist and QMessageBox.question(
-                self, "cineColorQt", f"{exist} of the {len(jobs)} files already exist in\n{out}.\n"
-                "Overwrite them?") != QMessageBox.Yes:
-            return
+        dirs = sorted({os.path.join(out, sub) for _, _, sub in jobs} if per_seg else {out})
+        own, foreign = [], 0
+        for d in dirs:
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        if not e.is_file():
+                            continue
+                        if OWN_FRAME_RE.match(e.name):
+                            own.append(e.path)
+                        elif cm.image_family(e.name):
+                            foreign += 1
+            except OSError:
+                pass
+        if own or foreign:
+            msg = []
+            if own:
+                msg.append(f"{len(own)} frame(s) of an earlier export (frame_<number>) are in the target --\n"
+                           "they are deleted first, then the new frames are written.")
+            if foreign:
+                msg.append(f"{foreign} other image file(s) are there as well -- they stay and would mix\n"
+                           "with the export (cineAlign and cineFlow read the whole folder).")
+            box = QMessageBox(QMessageBox.Warning, "Export Material",
+                              f"Target: {out}\n\n" + "\n\n".join(msg), parent=self)
+            go = box.addButton("Export", QMessageBox.AcceptRole)
+            box.addButton(QMessageBox.Cancel)
+            box.setDefaultButton(QMessageBox.Cancel)
+            box.exec_()
+            if box.clickedButton() is not go:
+                return
+            try:
+                for p in own:
+                    os.remove(p)
+            except OSError as e:
+                QMessageBox.warning(self, "cineColorQt", f"Earlier export not removed:\n{e}")
+                return
         self.settings["material_fmt"] = fi
         self.settings["material_layout"] = int(per_seg)
         if per_seg:
@@ -4833,10 +5462,25 @@ class Main(QMainWindow):
         if k == Qt.Key_4:
             self.cmb_ver.setCurrentIndex(3); return True
         if k == Qt.Key_5 and self.names:
+            if self._tune:
+                self.status.showMessage("Analysis area: switch Tune off first (Esc)")
+                return True
             self._area_toggle(); return True
+        if k == Qt.Key_T:
+            d = -1 if mod & Qt.ShiftModifier else 1
+            m = (self._tune + d) % 3
+            if m == 1 and not self._tune_ok(1, quiet=True):
+                m = (m + d) % 3
+                if m == 2 and not self._tune_ok(2, quiet=True):
+                    m = 1
+            self.cmb_tune.setCurrentIndex(m)
+            return True
         if k == Qt.Key_Escape and self._aw is not None and self._aw.isRunning():
             self._aw.stop()
             self.status.showMessage("Stopping analysis -- continuing with the frames analysed so far …")
+            return True
+        if k == Qt.Key_Escape and self._tune:
+            self.cmb_tune.setCurrentIndex(0)
             return True
         if k == Qt.Key_G:
             self.cmb_grey.setCurrentIndex((self.cmb_grey.currentIndex() + 1) % self.cmb_grey.count())
@@ -4873,6 +5517,14 @@ class Main(QMainWindow):
             ("w", "split line: off -> Original | Corrected -> Corrected | Original"),
             ("", "  drag the line with the mouse"),
             ("O (hold)", "original only"),
+            ("T / Shift+T", "Tune: off -> Amount -> Trim -> off, backwards with Shift (Esc: off) --"),
+            ("", "  variants side by side, the current setting in the middle; Trim: each"),
+            ("", "  neighbor one step towards the color it lies at in the vectorscope"),
+            ("", "  (0.05 decades = CC05)"),
+            ("Tune: click a neighbor", "take its value;  Shift / Ctrl+click: and a smaller / larger step"),
+            ("Tune: middle tile", "drag pans, wheel zooms (all tiles), double click: whole frame;"),
+            ("", "  left / right click: smaller / larger step (the value stays)"),
+            ("", "  O (hold): the middle shows the original"),
             ("v", "preview with the next group (changes nothing; any change to the"),
             ("", "  group's settings switches back to the own group)"),
             ("g", "gray pixels: off / anchors / clusters / rejected / all"),
@@ -4944,6 +5596,8 @@ class Main(QMainWindow):
         s.setdefault("analysis_warnings", False)
         s.setdefault("analysis_threads", max(1, min(8, (os.cpu_count() or 2) - 1)))
         s.setdefault("play_fps", 18)
+        for k, v in TUNE_START.items():
+            s.setdefault(k, v)
         return s
 
     def _ana(self):

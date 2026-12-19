@@ -15,6 +15,8 @@
 
 import numpy as np
 
+VERSION = "4.4"
+
 from PyQt5.QtCore import Qt, QPoint, QRect, QRectF, pyqtSignal
 from PyQt5.QtGui import QImage, QPixmap, QPainter, QPalette, QColor
 from PyQt5.QtWidgets import (QApplication, QWidget, QSizePolicy, QStyle,

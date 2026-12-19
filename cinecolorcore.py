@@ -15,7 +15,6 @@
 
 import json
 import os
-import re
 import struct
 import threading
 import time
@@ -27,6 +26,10 @@ import cv2
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 from scipy.optimize import minimize_scalar
+
+import cinemedia
+
+VERSION = "4.4"
 
 CACHE_NAME = "cinecolor_cache.npz"
 STATE_NAME = "cinecolor_state.json"
@@ -97,42 +100,54 @@ STAGE1_MAX_PASSES = 30
 MIN_GREY_POOL = 130000
 MIN_GREY_FLOOR = 50
 
-FAMILIES = (("tif", (".tif", ".tiff")), ("png", (".png",)), ("jpg", (".jpg", ".jpeg")))
+_FAM = {"TIFF": "tif", "PNG": "png", "JPEG": "jpg"}
 
-def _num_key(name):
-    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
+def material(layout):
+    folder = layout.path
+    imgs = [c for c in layout.containers if c.kind == "images"]
+    vids = [c for c in layout.containers if c.kind == "video"]
+    names = [os.path.relpath(p, folder) for c in imgs for p in c.files]
+    cnt = {}
+    for c in imgs:
+        cnt[c.family] = cnt.get(c.family, 0) + len(c)
+    fam = _FAM.get(max(cnt, key=cnt.get)) if cnt else None
+    notes = []
+    if vids:
+        notes.append(f"{len(vids)} video file(s) skipped -- cineColor reads image folders only")
+    ign = sum(c.ignored for c in imgs)
+    if ign:
+        notes.append(f"{ign} image file(s) in another format ignored")
+    if len(cnt) > 1:
+        notes.append("scene folders in different formats: " + ", ".join(
+            f"{c.name} {c.family}" for c in imgs))
+    return names, fam, notes, cinemedia.check(cinemedia.Layout(folder, layout.mode, imgs))
 
-def image_family(names):
-    best, fam = [], None
-    for key, exts in FAMILIES:
-        sel = [f for f in names if f.lower().endswith(exts)]
-        if len(sel) > len(best):
-            best, fam = sel, key
-    return sorted(best, key=_num_key), fam
+def selection(folder, files):
+    groups = {}
+    for f in files:
+        fam = cinemedia.image_family(f)
+        if fam:
+            groups.setdefault(fam, []).append(os.path.join(folder, os.path.basename(f)))
+    if not groups:
+        return cinemedia.Layout(folder, "empty")
+    fam = max(groups, key=lambda k: len(groups[k]))
+    rest = sum(len(v) for k, v in groups.items() if k != fam)
+    return cinemedia.Layout(folder, "flat", [cinemedia.Container("images", folder, groups[fam], fam, rest)])
 
-def list_images(folder):
-    try:
-        names = [f for f in os.listdir(folder) if os.path.isfile(os.path.join(folder, f))]
-    except OSError:
-        return [], None
-    best, fam = [], None
-    for key, exts in FAMILIES:
-        sel = [f for f in names if f.lower().endswith(exts)]
-        if len(sel) > len(best):
-            best, fam = sel, key
-    return sorted(best, key=_num_key), fam
+def dir_cuts(names):
+    return [k for k in range(len(names) - 1)
+            if os.path.dirname(names[k]) != os.path.dirname(names[k + 1])]
 
 def read_code(path, reduced=False):
-    buf = np.fromfile(path, dtype=np.uint8)
-    flag = cv2.IMREAD_REDUCED_COLOR_2 if reduced else cv2.IMREAD_UNCHANGED
-    img = cv2.imdecode(buf, flag) if buf.size else None
-    if img is None:
-        raise OSError(f"cannot read {path}")
-    if img.ndim == 2:
-        img = np.stack([img] * 3, -1)
-    img = img[..., :3][..., ::-1]
+    if reduced:
+        buf = np.fromfile(path, dtype=np.uint8)
+        img = cv2.imdecode(buf, cv2.IMREAD_REDUCED_COLOR_2) if buf.size else None
+        if img is None:
+            raise OSError(f"cannot read {path}")
+        return np.ascontiguousarray(img[..., ::-1], dtype=np.float32) * np.float32(1 / 255)
+    img = cinemedia.read_frame(path)
     div = 65535.0 if img.dtype == np.uint16 else 255.0
-    return np.ascontiguousarray(img, dtype=np.float32) / np.float32(div)
+    return img.astype(np.float32) * np.float32(1.0 / div)
 
 def read_icc(buf):
     b = bytes(buf)
@@ -510,7 +525,8 @@ def scenes_from(A, prm=DEFAULTS, force_cuts=()):
     e, h = A["edge"], A["hdist"]
     n = A["n"]
     cuts = [k for k in range(n - 1) if e[k] < prm["trust_cut"] and h[k] > prm["hist_cut"]]
-    cuts = sorted(set(cuts) | {int(k) for k in force_cuts if 0 <= k < n - 1})
+    forced = {int(k) for k in force_cuts if 0 <= k < n - 1}
+    cuts = sorted(set(cuts) | forced)
     b = [0] + [k + 1 for k in cuts] + [n]
     out = []
     for j in range(len(b) - 1):
@@ -518,7 +534,7 @@ def scenes_from(A, prm=DEFAULTS, force_cuts=()):
         L = c - a
         uns = L < prm["unstable_len"] or (
             L < prm["unstable_short"] and float(np.median(e[a:c - 1])) < prm["unstable_trust"])
-        if out and uns and out[-1][2]:
+        if out and uns and out[-1][2] and (a - 1) not in forced:
             out[-1] = (out[-1][0], c, True)
         else:
             out.append((a, c, uns))
@@ -795,7 +811,7 @@ def fit(P, prm=DEFAULTS, log=None):
         log(f"  {k + 1:2d}  Δ {dlt:.4f}  " + "  ".join(
             f"{'SMH'[j]} {L[j, 0] - L[j, 1]:+.3f} {L[j, 2] - L[j, 1]:+.3f}" for j in range(len(anchors))))
     if passes:
-        log("  anchors  " + "  ".join(f"{'SMH'[j]} Y {lum(x[j]):.3f} n {a['n']}"
+        log("  anchors  " + "  ".join(f"{'SMH'[j]} log Y {np.log10(max(lum(x[j]), 1e-9)):.2f} n {a['n']}"
                                       for j, a in enumerate(anchors)))
         log("  gamma    " + "  ".join(f"{c} {M['T1'][c]['gamma']:.2f}" for c in CH))
     M["anchors"] = anchors
@@ -827,12 +843,13 @@ def fit(P, prm=DEFAULTS, log=None):
             pts = np.array(pts)
             yy = lum(pts)
             M["T2"] = {c: curve_make(pts[:, i], yy, prm["limit"]) for i, c in enumerate(CH)}
-        log("Stage 2 bands: Y range, status, cluster center (log R/G B/G), pixels")
+        log("Stage 2 bands: log Y range, status, cluster center (log R/G B/G), pixels")
         for r in bands:
             st = {"ok": "gray", "verworfen": "colored", "leer": "empty"}[r["status"]]
             ctr = (f"{r['center'][0]:+.3f} {r['center'][1]:+.3f}  n {r['n']}"
                    if r["center"] is not None else "")
-            log(f"  {r['lo']:.3f}–{r['hi']:.3f}  {st:8s}{ctr}")
+            lo, hi = (float(np.log10(max(r[k], 1e-9))) for k in ("lo", "hi"))
+            log(f"  {lo:5.2f} … {hi:5.2f}  {st:8s}{ctr}")
         if M["T2"]:
             hits = {c: M["T2"][c]["hit"] for c in CH if M["T2"][c]["hit"]}
             if hits:

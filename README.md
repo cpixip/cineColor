@@ -16,11 +16,19 @@ cineColor is one of the cineTools, next to [cineFlow](https://github.com/cpixip/
 
 ## How it works
 
-Work starts by dropping a folder with the frames of a film onto the window. The program analyses the frames and tries to divide the film into segments of coherent colour.
+Work starts by dropping a folder onto the window. It is either a folder with the frames of a film, or a project folder whose scenes are the folders one level below it. Folders the cineTools create themselves, such as `_LUT` and `_cineColor`, are never taken as scenes. If a folder holds frames and scene folders at the same time, cineColor asks whether to use only the frames in the folder itself. Video files are not read.
+
+The frame number is read from the digits at the end of the file name, as DaVinci writes it (`Frame_00012345.tif`). The LUTs are later assigned to the frames by these numbers, so cineColor checks that the assignment is unique: every frame needs a number, and no number may occur twice. Gaps in the numbering are accepted.
+
+The program then analyses the frames and divides the film into segments of coherent colour. A gap in the frame numbers and the boundary between two scene folders always start a new segment.
 
 All segments are first put into one large group, "All".[^1] In a first check, take segments whose ΔR/G or ΔB/G is marked orange out of the estimate by removing their checkmark; such a segment is then *passive*. Typically these are scenes of a sunset, for example. Taking these outliers out usually stabilises the estimate.
 
-This is the moment to look at the whole film, or at least at the important scenes. The computed correction may well be usable already. cineColor then offers two ways to get the corrected material. **Export LUTs …** writes the computed LUTs in a format that the sister program [cineAlign](https://github.com/cpixip/cineAlign) reads and applies. Alternatively, **Export Material …** renders the corrected film directly from cineColor, for instance as a folder of 16-bit TIFF files.
+This is the moment to look at the whole film, or at least at the important scenes. The computed correction may well be usable already. cineColor then offers two ways to get the corrected material.
+
+**Export LUTs …** writes the LUTs into the sub-folder `_LUT` of the material: `csample.cube` for the group "All", and one `csample_<first>-<last>_<group>.cube` for each range of frames in another group. The sister program [cineAlign](https://github.com/cpixip/cineAlign) finds them there and applies them while it aligns the frames to the sprocket hole, so colour correction and alignment come out of one run.
+
+Alternatively, **Export Material …** renders the corrected film directly from cineColor, as TIFF, PNG or JPG. The files are named by their frame number (`frame_00012345.tif`) and go either into one folder or into one folder per segment, as scenes for [cineFlow](https://github.com/cpixip/cineFlow).
 
 cineColor uses a number of keyboard shortcuts; the key `h` shows an overview.
 
@@ -63,6 +71,27 @@ The two **trims** shift red and blue against green, in decades, by up to ±0.15.
 Values other than zero are shown in orange. The checkbox **active** next to Trim out switches it off in the display only, to compare; the LUTs and the exported material keep it. Switching off Trim in removes it from the computation altogether. **Reset** sets a trim back to zero; a double click on the amount slider or its label resets the amount.
 
 Try **Trims** if the **Amount** slider does not improve the result. 
+
+## Tune
+
+Small corrections are easier to judge side by side than one after the other. **Tune** (`T`, backwards with `Shift`+`T`) shows the frame several times next to each other: the current setting in the middle, around it variants one step away. It works like a ring-around in the darkroom.
+
+![Tune, amount](images/02-tune-amount.png)
+
+*Tune for the amount: the current 65 % in the middle, steps of 20 % on either side. Shown with Sat 200 %, so that the differences are easier to see.*
+
+![Tune, trim](images/03-tune-trim.png)
+
+*Tune for Trim out, step 0.05 decades: each neighbour shifted towards the colour named on it. Also with Sat 200 %.*
+
+- **Amount** shows a row: the current amount in the middle, one and two steps less on the left, more on the right.
+- **Trim** shows seven tiles: the current Trim out in the middle, and around it six neighbours, each one step towards the colour it sits at in the vectorscope. Blue is on the right, then counter-clockwise magenta, red, yellow, green and cyan.
+
+A click on a neighbour takes over its value, and that tile moves to the middle. `Shift`+click also takes the next smaller step, `Ctrl`+click the next larger one. On the middle tile, a left click makes the step smaller and a right click makes it larger. Values beyond the limits of a control are not shown.
+
+All tiles show the same part of the frame. Drag in the middle tile to move it, use the wheel to zoom. A double click shows the whole frame again. Holding `O` shows the original in the middle tile. `Esc` switches Tune off.
+
+The steps start at 20 % for the amount and at 0.05 decades for the trim, about CC05. Both can be set in `cineColorQt_settings.json` (`tune_amount_step`, `tune_trim_step`).
 
 ## Working with the vectorscope
 
@@ -118,7 +147,9 @@ The area is stored with the material. New material starts with the area used las
 
 ## Installation
 
-cineColor is a set of Python scripts; put them in one folder. It needs Python 3.11 or newer and these packages:
+cineColor is a set of Python scripts; put all of them in one folder. One of them, `cinemedia.py`, is shared with the other cineTools, and each tool comes with its own copy. If Python loads an older copy of a file — from another folder earlier in its search path, for instance — cineColor says so at start and names the file.
+
+It needs Python 3.11 or newer and these packages; `tifffile` is optional and reads TIFF faster:
 
 ```
 pip install numpy scipy opencv-python PyQt5 matplotlib
@@ -136,7 +167,7 @@ The key `h` lists keys and mouse actions. Most controls explain themselves in th
 
 ## Status
 
-This is version 4.2: working software that one person uses on his own films, published in the hope that it is useful to others.
+This is version 4.4: working software that one person uses on his own films, published in the hope that it is useful to others.
 
 **No support is promised.** Bug reports are welcome and will be read.
 
