@@ -123,7 +123,8 @@ TUNE_OUT = (24, 24, 24)
 TUNE_GAP = 10
 TUNE_ZOOM = 1.25
 TUNE_AMOUNT_STEPS = (50, 20, 10, 5, 2, 1)
-TUNE_TRIM_STEPS = (0.10, 0.05, 0.025, 0.01, 0.005)
+TUNE_TRIM_STEPS = (0.20, 0.15, 0.10, 0.05, 0.025, 0.01, 0.005)
+TRIM_LIM = 0.30
 TUNE_START = {"tune_amount_step": 20, "tune_trim_step": 0.05}
 TUNE_HEX = ((0, "B", (0, 1)), (60, "Mg", (1, 1)), (120, "R", (1, 0)),
             (180, "Yl", (0, -1)), (240, "G", (-1, -1)), (300, "Cy", (-1, 0)))
@@ -1071,7 +1072,8 @@ class Main(QMainWindow):
         self.cmb_fg.setFocusPolicy(Qt.NoFocus)
         self.cmb_fg.setMinimumContentsLength(10)
         self.cmb_fg.setToolTip("Show only the segments of one group (also: click the group\n"
-                               "in the group list). ↑/↓, playback and P stay inside.")
+                               "in the group list). ↑/↓, playback and P stay inside; playback\n"
+                               "loops over the shown segments.")
         self.cmb_fg.currentIndexChanged.connect(lambda *_: self._filter_changed())
         hl.addWidget(self.cmb_fg, 1)
         self.cmb_fm = QComboBox()
@@ -1392,10 +1394,16 @@ class Main(QMainWindow):
         side.addWidget(self._build_view_panel())
         self.btn_lut = b = QPushButton("Export LUTs …")
         b.setFocusPolicy(Qt.NoFocus)
-        b.setToolTip("Write csample.cube (and the range LUTs) into _LUT in the image folder\n"
-                     "(Rec.709 code -> code) -- cineAlign2 picks them up there.\n"
-                     "Stale groups are computed first.")
+        self._lut_tip = ("Write csample.cube (and the range LUTs) into _LUT in the image folder\n"
+                         "(Rec.709 code -> code) -- cineAlign2 picks them up there.\n"
+                         "Stale groups are computed first.\n"
+                         "Orange frame: the LUTs in _LUT differ from what would be written now.")
+        b.setToolTip(self._lut_tip)
         b.clicked.connect(self._save_lut)
+        self._lut_timer = QTimer(self)
+        self._lut_timer.setInterval(700)
+        self._lut_timer.timeout.connect(self._lut_check)
+        self._lut_timer.start()
         r = QHBoxLayout(); r.setSpacing(6)
         r.addWidget(b, 1)
         b = QPushButton("Export Material …")
@@ -1758,7 +1766,7 @@ class Main(QMainWindow):
                 self.lbl_trim[key] = lab
                 grid.addWidget(lab, row, 1 + 2 * col)
                 sp = QDoubleSpinBox()
-                sp.setRange(-0.15, 0.15); sp.setSingleStep(0.005); sp.setDecimals(3)
+                sp.setRange(-TRIM_LIM, TRIM_LIM); sp.setSingleStep(0.005); sp.setDecimals(3)
                 sp.setFocusPolicy(Qt.ClickFocus)
                 sp.setToolTip(tip_val[io])
                 sp.valueChanged.connect(self._trim_in_changed if io == "in" else self._group_ui_changed)
@@ -3333,14 +3341,22 @@ class Main(QMainWindow):
         t0 = time.perf_counter()
         step = self._play_dir * self._play_speed
         nxt = self.idx + step
-        if self.scenes and self._filter_group() is not None and 0 <= nxt < len(self.names) \
-                and not self._seg_visible(self._scene_of(nxt)):
-            j = self._vis_segment(self._scene_of(nxt), 1 if step > 0 else -1)
+        d = 1 if step > 0 else -1
+        if self.scenes and self._filter_group() is not None:
+            j = None
+            if 0 <= nxt < len(self.names):
+                j = self._scene_of(nxt)
+                if not self._seg_visible(j):
+                    j = self._vis_segment(j, d)
             if j is None:
-                self._play_stop()
-                return
+                js = [k for k in range(len(self.scenes)) if self._seg_visible(k)]
+                if not js:
+                    self._play_stop()
+                    return
+                j = js[0] if d > 0 else js[-1]
             a, b = self.scenes[j]
-            nxt = a if step > 0 else b - 1
+            if not (a <= nxt < b):
+                nxt = a if d > 0 else b - 1
         if not (0 <= nxt < len(self.names)):
             end = len(self.names) - 1 if step > 0 else 0
             if self.idx != end:
@@ -5168,6 +5184,86 @@ class Main(QMainWindow):
                 runs.append((a, b, g))
         return runs
 
+    def _lut_plan(self):
+        runs = self._lut_runs()
+        if runs and (None in self.fno or len(set(self.fno)) != len(self.fno)):
+            return None, None, ("Range LUTs need unique frame numbers at the end of the file\n"
+                                "names (as cineAlign2 reads them) -- not the case here.")
+        nseg = {}
+        for j in range(len(self.scenes)):
+            nseg[self._group(j)] = nseg.get(self._group(j), 0) + 1
+        all_empty = nseg.get(cc.GROUP_ALL, 0) == 0
+        need = {g for _, _, g in runs if g != cc.GROUP_OFF}
+        if not all_empty:
+            need.add(cc.GROUP_ALL)
+        nofit = sorted(g for g in need if (self.RG.get(g) or {}).get("M") is None)
+        if nofit:
+            return None, None, ("No fit for group(s): " + ", ".join(nofit)
+                                + "\n(too few samples?) -- LUTs not written.")
+        plan = []
+        if not all_empty:
+            plan.append((cc.LUT_NAME, self.RG[cc.GROUP_ALL]["out"], cc.GROUP_ALL, None))
+        for a, b, g in runs:
+            f0, f1 = self.fno[a], self.fno[b - 1]
+            fn = f"csample_{f0:05d}-{f1:05d}_{file_safe(g)}.cube"
+            curve = cc.identity_curve() if g == cc.GROUP_OFF else self.RG[g]["out"]
+            plan.append((fn, curve, g, f"{f0}-{f1}"))
+        return plan, nseg, None
+
+    LUT_MARK_CSS = "QPushButton { border: 1px solid #ff8c28; color: #ffb060; }"
+
+    def _lut_check(self):
+        if not self.folder or not self.scenes or self.sel:
+            self._lut_mark(False)
+            return
+        if self._fitting():
+            return
+        plan, _nseg, err = self._lut_plan()
+        if plan is None:
+            self._lut_mark(True, err.split("\n")[0])
+            return
+        ld = cc.lut_dir(self.folder)
+        try:
+            disk = sorted((f, os.path.getmtime(os.path.join(d, f)))
+                          for d in (self.folder, ld) if os.path.isdir(d)
+                          for f in os.listdir(d)
+                          if f.lower() == cc.LUT_NAME or RANGE_RE.match(f))
+        except OSError:
+            disk = []
+        key = (tuple((fn, g, fr, hash(np.round(np.asarray(c, np.float64), 6).tobytes()))
+                     for fn, c, g, fr in plan), tuple(disk), ld)
+        if key == getattr(self, "_lut_key", None):
+            return
+        self._lut_key = key
+        self._lut_mark(not self._lut_matches(plan, ld))
+
+    def _lut_matches(self, plan, ld):
+        try:
+            if any(f.lower() == cc.LUT_NAME or RANGE_RE.match(f) for f in os.listdir(self.folder)
+                   if os.path.isfile(os.path.join(self.folder, f))):
+                return False
+            if not os.path.isdir(ld):
+                return False
+            have = {f for f in os.listdir(ld) if f.lower() == cc.LUT_NAME or RANGE_RE.match(f)}
+            if have != {fn for fn, _c, _g, _fr in plan}:
+                return False
+            for fn, curve, _g, _fr in plan:
+                disk, _com = cc.read_cube(os.path.join(ld, fn))
+                if disk.shape != np.shape(curve) or not np.allclose(disk, curve, atol=2e-6):
+                    return False
+        except (OSError, ValueError):
+            return False
+        return True
+
+    def _lut_mark(self, on, why=None):
+        if getattr(self, "_lut_marked", None) == (on, why):
+            return
+        self._lut_marked = (on, why)
+        self.btn_lut.setStyleSheet(self.LUT_MARK_CSS if on else "")
+        self.btn_lut.setToolTip((("Not written yet: " + why + "\n\n") if (on and why) else
+                                 ("The LUTs in _LUT are not up to date.\n\n" if on else ""))
+                                + self._lut_tip)
+
     def _save_lut(self):
         if self._fitting():
             self._when_idle(self._save_lut)
@@ -5178,23 +5274,9 @@ class Main(QMainWindow):
         if self.sel:
             self._save_lut_sel()
             return
-        runs = self._lut_runs()
-        if runs and (None in self.fno or len(set(self.fno)) != len(self.fno)):
-            QMessageBox.warning(self, "cineColorQt",
-                                "Range LUTs need unique frame numbers at the end of the file\n"
-                                "names (as cineAlign2 reads them) -- not the case here.")
-            return
-        nseg = {}
-        for j in range(len(self.scenes)):
-            nseg[self._group(j)] = nseg.get(self._group(j), 0) + 1
-        all_empty = nseg.get(cc.GROUP_ALL, 0) == 0
-        need = {g for _, _, g in runs if g != cc.GROUP_OFF}
-        if not all_empty:
-            need.add(cc.GROUP_ALL)
-        nofit = sorted(g for g in need if (self.RG.get(g) or {}).get("M") is None)
-        if nofit:
-            QMessageBox.warning(self, "cineColorQt", "No fit for group(s): " + ", ".join(nofit)
-                                + "\n(too few samples?) -- LUTs not written.")
+        plan, nseg, err = self._lut_plan()
+        if plan is None:
+            QMessageBox.warning(self, "cineColorQt", err)
             return
         name, ok = QInputDialog.getText(self, "LUT name", "Film name (goes into the LUT header):",
                                         text=self.film or self._suggest_name())
@@ -5207,30 +5289,25 @@ class Main(QMainWindow):
         except OSError as e:
             QMessageBox.warning(self, "cineColorQt", f"Old LUTs not set aside:\n{e}")
             return
-        base = os.path.join(ld, cc.LUT_NAME)
+        all_empty = nseg.get(cc.GROUP_ALL, 0) == 0
         jobs = []
-        if not all_empty:
-            rA = self.RG[cc.GROUP_ALL]
-            jobs.append((base, rA["out"], cc.lut_comments(
-                self.film, self.folder, len(self.names), self.fam, rA["M"], cc.GROUP_ALL,
-                nseg.get(cc.GROUP_ALL, 0), self._gs_eff(cc.GROUP_ALL))))
-        for a, b, g in runs:
-            f0, f1 = self.fno[a], self.fno[b - 1]
-            fn = f"csample_{f0:05d}-{f1:05d}_{file_safe(g)}.cube"
+        for fn, curve, g, frames in plan:
             if g == cc.GROUP_OFF:
-                curve, M, gs = cc.identity_curve(), None, None
+                M, gs = None, None
             else:
-                r = self.RG[g]
-                curve, M, gs = r["out"], r["M"], self._gs_eff(g)
+                M, gs = self.RG[g]["M"], self._gs_eff(g)
+            kw = {} if frames is None else {"frames": frames}
             jobs.append((os.path.join(ld, fn), curve, cc.lut_comments(
                 self.film, self.folder, len(self.names), self.fam, M, g, nseg.get(g, 0), gs,
-                frames=f"{f0}-{f1}")))
+                **kw)))
         try:
             for path, curve, com in jobs:
                 cc.write_cube(path, curve, com)
         except OSError as e:
             QMessageBox.warning(self, "cineColorQt", f"LUT not saved:\n{e}")
             return
+        self._lut_key = None
+        self._lut_check()
         nb = 0 if all_empty else 1
         self.status.showMessage(f"LUTs saved to {cc.LUT_DIR}: {nb} base" + (" (empty)" if all_empty else "")
                                 + f" + {len(jobs) - nb} range LUTs"
