@@ -22,7 +22,7 @@ The frame number is read from the digits at the end of the file name, as DaVinci
 
 The program then analyses the frames and divides the film into segments of coherent colour. A gap in the frame numbers and the boundary between two scene folders always start a new segment.
 
-All segments are first put into one large group, "All".[^1] In a first check, take segments whose ΔR/G or ΔB/G is marked orange out of the estimate by removing their checkmark; such a segment is then *passive*. Typically these are scenes of a sunset, for example. Taking these outliers out usually stabilises the estimate.
+All segments are first put into one large group, "All".[^1] In a first check, take segments whose ΔR/G or ΔB/G is marked orange out of the estimate by removing their checkmark, or select several of them and assign them to "All" as passive with a right click; such a segment is then *passive*. Typically these are scenes of a sunset, for example. Taking these outliers out usually stabilises the estimate.
 
 This is the moment to look at the whole film, or at least at the important scenes. The computed correction may well be usable already. cineColor then offers two ways to get the corrected material.
 
@@ -37,6 +37,8 @@ If the simple approach with the group "All" does not lead to success, there are 
 The same context menu assigns segments to a group as active or passive. The transformation is estimated only from the segments of a group that are active; the passive ones are corrected with it, but do not contribute to it. This way a single scene with many gray tones can be used for the estimate (set to active), and the resulting transformation applied to 20 or 30 other scenes that ended up on the same reel at the same time (same group, but passive).
 
 For extreme cases in which the automatic estimate fails, cineColor offers the "Picks" mode. Here the user sets test points by hand on parts of the image that are known to be gray. If even this does not help, there is a completely manual mode, in which the colours are shifted with the mouse in the vectorscope (see below).
+
+Two ways of working have proved themselves: leaving the whole film in "All", and forming one group per scene. [WORKFLOWS.md](WORKFLOWS.md) goes through both, step by step, with examples.
 
 [^1]: Segments that the analysis finds unsteady (roll ends, splices, flashes; marked `~` after their number) start in "1:1" instead, without correction.
 
@@ -57,7 +59,7 @@ Stage 1 is iterated: each pass picks the least saturated pixels anew under the c
 
 Stage 2 looks for the gray cluster in each of the 13 brightness bands. A cluster that lies farther from neutral than the tolerance (default 0.06 decades) counts as coloured, and its band is not used. With too few usable bands, Stage 2 is dropped.
 
-The log below the group panel sums up the estimate. For Stage 1 it names the cast found in the input at the three anchors, in words, and whether the passes converged; "drifting" in orange means the anchors were still moving. For Stage 2 it shows which bands were used, from dark to bright: ✓ gray, ✗ coloured, · empty. Warnings are orange. The checkbox **details** adds the full protocol of the fit.
+The log below the group panel sums up the estimate. For Stage 1 it names the cast found in the input at the three anchors, in words, and how the passes ended: "converged" means the last pass moved the anchors by less than 0.003 decades, "settling" by less than 0.01 and still decreasing, "drifting" in orange means they were still moving. More passes help in the last two cases. For Stage 2 it shows which bands were used, from dark to bright: ✓ gray, ✗ coloured, · empty. Warnings are orange. The checkbox **details** adds the full protocol of the fit.
 
 ## Amount and trims
 
