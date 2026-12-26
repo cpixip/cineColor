@@ -128,6 +128,8 @@ A version holds the estimator, the amount, both trims, the Stage 1 passes, the S
 
 Different sets of gray picks are compared this way: `Ctrl`+`Y`, delete or add picks in the new version, then step back and forth.
 
+Versions can also be compared side by side. `Ctrl`+`W` holds the correction shown on the left half of the split line (split mode **Held | Corr**); the right half follows the current settings. Step to another version, or change amount and trims, and compare. `Ctrl`+`W` again holds what is shown then, so any version can serve as the reference. The left banner names the version the held state belongs to, or "earlier state" if that version has since been changed or deleted. Choosing another split mode releases the hold.
+
 Another option available with versions: you can have one version using Stage 1+2, and another using a LUT imported from somewhere else. 
 
 ## Importing existing LUTs
@@ -169,7 +171,7 @@ The key `h` lists keys and mouse actions. Most controls explain themselves in th
 
 ## Status
 
-This is version 4.4: working software that one person uses on his own films, published in the hope that it is useful to others.
+This is version 4.5: working software that one person uses on his own films, published in the hope that it is useful to others.
 
 **No support is promised.** Bug reports are welcome and will be read.
 

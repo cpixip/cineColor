@@ -13,6 +13,7 @@
 # Commercial licences are available for use cases the GPL does not cover.
 # Enquiries: license@pixelcircus.com
 
+import copy
 import json
 import os
 import re
@@ -44,7 +45,7 @@ import cinecolorcore as cc
 import cinemedia as cm
 import colorui
 
-VERSION = "4.4"
+VERSION = "4.5"
 
 def _version(mod):
     try:
@@ -1034,6 +1035,7 @@ class Main(QMainWindow):
         self._hold_orig = False
         self.split_x = 0.5
         self._ab = None
+        self._held = None
         self._hover = None
         self._tune = 0
         self._tv = None
@@ -1146,16 +1148,18 @@ class Main(QMainWindow):
         self.cmb_ver.setToolTip("Corrected image: Stage 1 (key 1), Stage 1+2 (2), as the group\n"
                                 "writes its LUT (3), or Original (4).\n"
                                 "Key 5 shows the analysis area on top of any of them.")
-        self.cmb_ver.currentIndexChanged.connect(lambda *_: self._redraw())
+        self.cmb_ver.currentIndexChanged.connect(lambda *_: (self._ver_style(), self._redraw()))
         top.addWidget(self.cmb_ver)
         top.addSpacing(8)
         top.addWidget(QLabel("Split:"))
         self.cmb_split = QComboBox()
-        self.cmb_split.addItems(["Off", "Orig | Corr", "Corr | Orig"])
+        self.cmb_split.addItems(["Off", "Orig | Corr", "Corr | Orig", "Held | Corr"])
         self.cmb_split.setFocusPolicy(Qt.NoFocus)
         self.cmb_split.setToolTip("Split line, drag it with the mouse (w: off -> Original | Corrected\n"
-                                  "-> Corrected | Original). Hold O: original only.")
-        self.cmb_split.currentIndexChanged.connect(lambda *_: self._compose_show())
+                                  "-> Corrected | Original). Hold O: original only.\n"
+                                  "Held | Corr: holds the correction shown now on the left; switch\n"
+                                  "versions (Ctrl+B / Ctrl+N) or change amount and trims to compare.")
+        self.cmb_split.currentIndexChanged.connect(self._split_changed)
         top.addWidget(self.cmb_split)
         top.addSpacing(8)
         top.addWidget(QLabel("Tune:"))
@@ -3438,9 +3442,12 @@ class Main(QMainWindow):
         a = apply_curve(src, self._tabs_in()[0])
         key = self._out_key()
         b = apply_curve(src, self.tab_out[key]) if key is not None else a.copy()
+        c = apply_curve(src, self._held[0]) if self._held_on() else None
         sat = self.sl_sat.value() / 100.0
         if sat != 1.0:
             a, b = saturate(a, sat), saturate(b, sat)
+            if c is not None:
+                c = saturate(c, sat)
         gm = self.cmb_grey.currentIndex()
         if gm and self.R is not None and not (self.R["M"].get("imported") or self.R["M"].get("orig")):
             Tin = cc.trim_curve(*self.R.get("tin", (0.0, 0.0)))
@@ -3460,7 +3467,10 @@ class Main(QMainWindow):
                     img[hit] = mix[hit]
         if self.flip:
             a, b = np.ascontiguousarray(a[::-1]), np.ascontiguousarray(b[::-1])
+            if c is not None:
+                c = np.ascontiguousarray(c[::-1])
         self._ab = (a, b, size)
+        self._held_img = c
         self._compose_show()
         self.cv.marks = self._pick_marks()
 
@@ -3869,6 +3879,57 @@ class Main(QMainWindow):
         whole = a <= 0.5 and b <= 0.5 and c >= W - 0.5 and d >= H - 0.5
         return (a, b, c, d), whole
 
+    def _held_on(self):
+        return self._held is not None and self.cmb_split.currentIndex() == 3
+
+    def _split_changed(self, *_):
+        if self.cmb_split.currentIndex() == 3:
+            self._hold_now()
+        else:
+            self._held = None
+            self._held_img = None
+            self._redraw()
+
+    def _hold_now(self):
+        key = self._out_key() if self.names else None
+        if key is None or key not in getattr(self, "tab_out", {}):
+            self._held = None
+            if self.cmb_split.currentIndex() == 3:
+                self.cmb_split.blockSignals(True)
+                self.cmb_split.setCurrentIndex(0)
+                self.cmb_split.blockSignals(False)
+            self.status.showMessage("nothing to hold -- no correction shown yet")
+        else:
+            g = self._shown_group()
+            cfg = None
+            if g not in (None, cc.GROUP_OFF):
+                vs, i = self._versions(g)
+                cfg = copy.deepcopy(vs[i])
+            self._held = (np.array(self.tab_out[key], copy=True), self._banner_corr(version=False)[0], g, cfg)
+            self.cmb_split.blockSignals(True)
+            self.cmb_split.setCurrentIndex(3)
+            self.cmb_split.blockSignals(False)
+            self.status.showMessage("held on the left -- switch versions or change "
+                                    "amount and trims to compare (Ctrl+W holds again)")
+        self._held_img = None
+        self._redraw()
+
+    def _held_banner(self):
+        _tab, txt, g, cfg = self._held
+        tag = ""
+        if cfg is not None and g in self.groups:
+            vs, _i = self._versions(g)
+            js = [j for j, v in enumerate(vs) if v == cfg]
+            if not js:
+                tag = "  ·  earlier state"
+            elif len(vs) > 1:
+                tag = f"  ·  v{js[0] + 1}"
+        return (txt + tag + "  (held)", QColor(*ORIG_COL), False)
+
+    def _ver_style(self):
+        self.cmb_ver.setStyleSheet("" if self.cmb_ver.currentIndex() == 2 else
+                                   "QComboBox { border: 2px solid #ff8c28; color: #ff8c28; }")
+
     def _split_mode(self):
         return self.cmb_split.currentIndex()
 
@@ -3886,10 +3947,15 @@ class Main(QMainWindow):
             img, ban = a, [(self._orig_text() + "  (O held)", QColor(*ORIG_COL), False)]
         elif mode:
             mid = split_col(a.shape[1], self.split_x)
-            l, r = (a, b) if mode == 1 else (b, a)
+            c = getattr(self, "_held_img", None)
+            if mode == 3 and c is not None and c.shape == b.shape:
+                l, r = c, b
+                ban = [self._held_banner(), corr]
+            else:
+                l, r = (a, b) if mode != 2 else (b, a)
+                ban = [corr, orig] if mode == 2 else [orig, corr]
             img = np.hstack([l[:, :mid], r[:, mid:]])
             img[:, max(0, mid - 1):mid + 1] = SPLIT_COL
-            ban = [orig, corr] if mode == 1 else [corr, orig]
         else:
             img, ban = b, [corr]
         self.cv.split_on = bool(mode)
@@ -3897,7 +3963,7 @@ class Main(QMainWindow):
         self.cv.banner = ban
         self.cv.set_image(np.ascontiguousarray(img), size)
 
-    def _banner_corr(self):
+    def _banner_corr(self, version=True):
         ver, key = self._ver(), self._out_key()
         if ver == 4 or not self.scenes:
             return (self._orig_text() + "  (display 4)" if ver == 4 else "no segments yet",
@@ -3916,6 +3982,10 @@ class Main(QMainWindow):
         if sg in self._stale:
             st += "  (stale)"
         txt = f"{sg}  ·  {st}"
+        if version:
+            vs, i = self._versions(sg)
+            if len(vs) > 1:
+                txt += f"  ·  v{i + 1}"
         if pg is not None:
             txt = f"PREVIEW  {txt}     (frame belongs to {cur})"
         return (txt, self._group_color(sg), pg is not None)
@@ -5496,6 +5566,8 @@ class Main(QMainWindow):
         if k == Qt.Key_A and mod & Qt.ControlModifier:
             self._select_all()
             return True
+        if mod & Qt.ControlModifier and k == Qt.Key_W:
+            self._hold_now(); return True
         if mod & Qt.ControlModifier and k in (Qt.Key_B, Qt.Key_N, Qt.Key_Y, Qt.Key_X):
             self._version_key({Qt.Key_B: "prev", Qt.Key_N: "next",
                                Qt.Key_Y: "new", Qt.Key_X: "delete"}[k])
@@ -5506,10 +5578,14 @@ class Main(QMainWindow):
             step = 100 if mod & Qt.ControlModifier else 10 if mod & Qt.ShiftModifier else 1
             self._goto(self.idx + (step if k == Qt.Key_Right else -step))
             return True
-        if k == Qt.Key_Home:
-            self._goto(0); return True
-        if k == Qt.Key_End:
-            self._goto(len(self.names) - 1); return True
+        if k in (Qt.Key_Home, Qt.Key_End):
+            first, last = 0, len(self.names) - 1
+            if self.scenes and self._filter_group() is not None:
+                js = [j for j in range(len(self.scenes)) if self._seg_visible(j)]
+                if js:
+                    first, last = self.scenes[js[0]][0], self.scenes[js[-1]][1] - 1
+            self._goto(first if k == Qt.Key_Home else last)
+            return True
         if k in (Qt.Key_Up, Qt.Key_Down):
             if self.scenes:
                 j = self._vis_segment(self._scene_of(self.idx), 1 if k == Qt.Key_Down else -1)
@@ -5521,7 +5597,7 @@ class Main(QMainWindow):
         if k == Qt.Key_L:
             self._play_cmd("fwd"); return True
         if k == Qt.Key_W:
-            self.cmb_split.setCurrentIndex((self.cmb_split.currentIndex() + 1) % 3)
+            self.cmb_split.setCurrentIndex((min(self.cmb_split.currentIndex(), 2) + 1) % 3)
             return True
         if k == Qt.Key_J:
             self._play_cmd("rev"); return True
@@ -5579,7 +5655,7 @@ class Main(QMainWindow):
         rows = [
             ("Navigation", ""),
             ("Left / Right", "frame ±1  (Shift ±10, Ctrl ±100)"),
-            ("Home / End", "first / last frame"),
+            ("Home / End", "first / last frame (with a group filter: of the segments shown)"),
             ("Up / Down", "next / previous segment (inside the filter)"),
             ("P / Shift+P", "next / previous frame with gray picks"),
             ("", ""),
@@ -5624,6 +5700,7 @@ class Main(QMainWindow):
             ("", "  several selected: delete them all (All and 1:1 stay)"),
             ("Ctrl+Y", "new version of the group's settings (copy of the current one)"),
             ("Ctrl+B / Ctrl+N", "previous / next version -- the one shown counts (LUT, export)"),
+            ("Ctrl+W", "hold the correction shown on the left (split Held | Corr) -- then compare"),
             ("Ctrl+X", "delete the current version"),
             ("", ""),
             ("Gray picks", ""),
@@ -5721,6 +5798,7 @@ class Main(QMainWindow):
         self.cmb_ver.blockSignals(True)
         self.cmb_ver.setCurrentIndex(int(np.clip(s.get("display", 3), 1, 4)) - 1)
         self.cmb_ver.blockSignals(False)
+        self._ver_style()
         self.cb_details.blockSignals(True)
         self.cb_details.setChecked(bool(s.get("log_details", False)))
         self.cb_details.blockSignals(False)
@@ -5760,7 +5838,7 @@ class Main(QMainWindow):
         s["curves_rgb"] = [cb.isChecked() for cb in self.cb_rgb]
         s["scope_gain"] = self.scope.gain_i
         s["scope_show"] = list(self.scope.show)
-        s["split"] = self.cmb_split.currentIndex()
+        s["split"] = self.cmb_split.currentIndex() % 3
         s["geometry"] = bytes(self.saveGeometry().toBase64()).decode("ascii")
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as fh:
