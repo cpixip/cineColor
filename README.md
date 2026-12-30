@@ -38,7 +38,7 @@ The same context menu assigns segments to a group as active or passive. The tran
 
 For extreme cases in which the automatic estimate fails, cineColor offers the "Picks" mode. Here the user sets test points by hand on parts of the image that are known to be gray. If even this does not help, there is a completely manual mode, in which the colours are shifted with the mouse in the vectorscope (see below).
 
-Two ways of working have proved themselves: leaving the whole film in "All", and forming one group per scene. [WORKFLOWS.md](WORKFLOWS.md) goes through both, step by step, with examples.
+Two ways of working have proved themselves: leaving the whole film in "All", and forming one group per scene. [This video](https://youtu.be/hLQju8WDVow) goes through both, step by step.
 
 [^1]: Segments that the analysis finds unsteady (roll ends, splices, flashes; marked `~` after their number) start in "1:1" instead, without correction.
 
